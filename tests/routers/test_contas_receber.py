@@ -1225,3 +1225,32 @@ def test_fluxo_informa_guias_carregando(monkeypatch):
                           competencia_de=None, competencia_ate=None, q=None, a_confirmar=False,
                           ordenar_por='parado', page=1, page_size=10)
     assert resposta['guias_carregando'] is True
+
+
+def test_processo_individual_recebe_a_nf_pelo_proprio_nup():
+    """Pedido de 30/11: remessa 21013 / processo 2600044480 com a NF 30496."""
+    notas = notas_por_nup([
+        {
+            'numero': '30496',
+            'prestador_cnpj': '08711085000128',
+            'data_emissao': date(2026, 11, 27),
+            'valor': Decimal('131.06'),
+            'valor_liquido': Decimal('125.56'),
+            'discriminacao': 'REF AS DESPESAS... NUP 46042044480202672',
+        }
+    ])
+    vinculo = _vinculo(nfse=False)
+    vinculo['protocolo'] = {**vinculo['protocolo'], 'numero': '2600044480'}
+    nups = {'2600044480': '46042044480202672'}
+
+    item = montar_item(_remessa(21013, '131.06'), vinculo, None, HOJE, notas, nups)
+    assert item['nfse']['numero'] == '30496'
+    assert item['nfse']['origem'] == 'nup_processo'
+    assert item['etapa_atual'] == 'recebimento'
+
+    # Sem o NUP do processo no portal, a NF não é deduzida.
+    sem = montar_item(_remessa(21013, '131.06'), vinculo, None, HOJE, notas, {})
+    assert sem['nfse'] is None
+    # NF gravada continua valendo mais que a do NUP.
+    gravada = montar_item(_remessa(21013, '131.06'), _vinculo(), None, HOJE, notas, nups)
+    assert gravada['nfse']['numero'] == '30400'

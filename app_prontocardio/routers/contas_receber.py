@@ -665,6 +665,11 @@ def montar_fluxo(
                 numeros_vinculados,
             )
         )
+    nups_dos_processos = {
+        processo: nota['nup']
+        for processo, nota in (notas_portal or {}).items()
+        if nota.get('nup')
+    }
     itens = [
         montar_item(
             r,
@@ -672,6 +677,7 @@ def montar_fluxo(
             sugestoes.get(r['cd_remessa']),
             hoje,
             notas_grupo,
+            nups_dos_processos,
         )
         for r in remessas
     ]
