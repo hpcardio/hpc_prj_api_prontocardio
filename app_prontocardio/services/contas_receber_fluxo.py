@@ -334,10 +334,18 @@ def _dias(desde: date | None, hoje: date) -> int | None:
     return (hoje - desde).days if desde else None
 
 
-def montar_item(remessa, vinculo, sugestao, hoje, notas_por_nup=None):
+def montar_item(  # noqa: PLR0913
+    remessa,
+    vinculo,
+    sugestao,
+    hoje,
+    notas_por_nup=None,
+    nups_dos_processos=None,
+):
     """Uma remessa com a situação de cada etapa.
 
     ``vinculo``: dados gravados (protocolo, nfse, recebimentos) ou None.
+    ``nups_dos_processos``: processo -> NUP na página Notas Fiscais do portal.
     """
     vinculo = vinculo or {}
     protocolo = vinculo.get('protocolo')
@@ -374,6 +382,13 @@ def montar_item(remessa, vinculo, sugestao, hoje, notas_por_nup=None):
         nota = notas_por_nup.get(protocolo.get('nup_grupo') or '')
         if nota:
             nfse = {**nota, 'origem': 'nup_grupo'}
+    if nfse is None and protocolo and notas_por_nup and nups_dos_processos:
+        # Processo individual (pedido de 30/11/2026, remessa 21013): a NF cita
+        # na discriminação o NUP do próprio processo (página Notas Fiscais).
+        nup = nups_dos_processos.get(str(protocolo.get('numero') or ''))
+        nota = notas_por_nup.get(nup or '')
+        if nota:
+            nfse = {**nota, 'origem': 'nup_processo'}
     recebimentos = (vinculo.get('recebimentos') or []) if nfse else []
 
     fechamento = remessa.get('dt_fechamento')
