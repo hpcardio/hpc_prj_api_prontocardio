@@ -291,3 +291,24 @@ def test_rota_registrada_no_app():
     # rotas existentes dos extratos preservadas
     assert '/biq/altas-hospitalares' in caminhos
     assert '/biq/admissoes-eletivas' in caminhos
+
+
+def test_nota_fora_do_extrato_vai_para_outras_notas():
+    # A PJ emitiu a nota dos plantões e outra de incentivo; só a primeira fecha no extrato.
+    m = medico('CARLOS EDUARDO TESTE NETO', '99001', uti_2='8460', emergencia='26340.48', altas='1260')
+    plantoes = nota('11111111000111', '13698', '36060.48', '32760.95', 'PLANTÃO UTI OUT/26 POR: CARLOS EDUARDO TESTE NETO')
+    incentivo = nota('11111111000111', '13692', '1500', '1362.75', 'INCENTIVO EMERGÊNCIA OUT/26 POR: CARLOS EDUARDO TESTE NETO')
+    r = conciliar(OUT26, [m], [plantoes, incentivo])
+    lin = r['medicos'][0]
+    assert (lin['status'], lin['nf'], lin['valor_liquido']) == ('conferido', '13698', 32760.95)
+    assert [n['numero_nfse'] for n in lin['outras_notas']] == ['13692']
+    assert r['notas_sem_medico'] == []
+
+
+def test_notas_que_nao_fecham_continuam_divergentes():
+    m = medico('ANA BEATRIZ TESTE', '99006', uti_1='1000')
+    a = nota('55555555000155', '1', '700', '690', 'CRM 99006 OUT/26')
+    b = nota('55555555000155', '2', '200', '196', 'CRM 99006 OUT/26')
+    lin = conciliar(OUT26, [m], [a, b])['medicos'][0]
+    assert (lin['status'], lin['nf'], lin['diferenca']) == ('divergente', '1, 2', -100.0)
+    assert lin['outras_notas'] == []

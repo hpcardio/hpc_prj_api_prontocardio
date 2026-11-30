@@ -16,6 +16,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from itertools import combinations
 
 COLUNAS = ('uti_1', 'uti_2', 'uti_3', 'uti_4', 'emergencia', 'eletivos', 'altas')
 CENTAVO = Decimal('0.01')
@@ -23,6 +24,7 @@ ZERO = Decimal('0.00')
 TOLERANCIA = Decimal('0.01')
 MIN_PARTES_NOME = 2
 ANO_DOIS_DIGITOS = 2
+MAX_NOTAS_COMBINACAO = 8
 
 CRITERIO_VINCULO = 'vinculo'
 CRITERIO_CRM = 'crm'
@@ -243,8 +245,27 @@ def conciliar(
     }
 
 
+def separar_notas_do_extrato(lista: list[Nota], total: Decimal) -> tuple[list[Nota], list[Nota]]:
+    """Se a soma das notas não fecha, usa o subconjunto que fecha no total do extrato.
+
+    Ex.: a PJ emitiu a nota dos plantões e outra de incentivo; só a primeira é
+    do extrato. A outra volta em ``outras_notas`` para o financeiro ver.
+    """
+    if len(lista) <= 1 or abs(sum((n.valor_servicos for n in lista), ZERO) - total) <= TOLERANCIA:
+        return lista, []
+    if len(lista) > MAX_NOTAS_COMBINACAO:
+        return lista, []
+    for tamanho in range(len(lista) - 1, 0, -1):
+        for grupo in combinations(lista, tamanho):
+            if abs(sum((n.valor_servicos for n in grupo), ZERO) - total) <= TOLERANCIA:
+                chaves = {n.chave for n in grupo}
+                return list(grupo), [n for n in lista if n.chave not in chaves]
+    return lista, []
+
+
 def _linha(medico, lista, criterio, medicos_por_nota, medicos, pagamentos) -> dict:
     total = medico.total
+    lista, outras = separar_notas_do_extrato(lista, total)
     compartilhadas = [n for n in lista if len(medicos_por_nota.get(n.chave, [])) > 1]
     bruto_nf = sum((n.valor_servicos for n in lista), ZERO)
     liquido_nf = sum((n.valor_liquido for n in lista), ZERO)
@@ -288,6 +309,7 @@ def _linha(medico, lista, criterio, medicos_por_nota, medicos, pagamentos) -> di
         'criterio': criterio,
         'status': status,
         'notas': notas_json,
+        'outras_notas': [_nota_json(n, pagamentos) for n in outras],
     }
 
 
