@@ -178,3 +178,63 @@ def test_busca_nfse_por_numero():
     rota.buscar_nfse(postgres, USUARIO, q='030083')
     params = postgres.executions[0][1]
     assert params['numero'] == '30083' and params['valor'] is None
+
+
+# ------------------------------------------------------- PDF da NFS emitida
+
+DANFSE = {'numero_nfse': '30496', 'codigo_verificacao_nfse': 'ABC123', 'prestador_inscricao_municipal': '123456'}
+
+
+def test_pdf_da_nfs_emitida_vem_do_iss_e_fica_guardado(monkeypatch):
+    chamadas = []
+    monkeypatch.setattr(rota, 'baixar_pdf_oficial', lambda *a: chamadas.append(a) or b'%PDF-1.4 nota')
+    sessao = FakeSession([[DANFSE]])
+
+    resposta = rota.ver_pdf_nfse('08.711.085/0001-28', '30496', sessao, USUARIO)
+
+    assert resposta.body == b'%PDF-1.4 nota'
+    assert resposta.headers['content-type'] == 'application/pdf'
+    assert 'inline' in resposta.headers['content-disposition']
+    assert resposta.headers['x-nfse-origem'] == 'iss'
+    assert chamadas == [('30496', 'ABC123', '123456')]
+    assert any('INSERT INTO api_prontocardio.contas_pagar_nfse_pdf' in sql for sql, _ in sessao.executions)
+
+
+def test_pdf_usa_a_copia_guardada_quando_o_iss_falha(monkeypatch):
+    def falha(*_a):
+        raise rota.PdfIndisponivel('ISS fora')
+
+    monkeypatch.setattr(rota, 'baixar_pdf_oficial', falha)
+    sessao = FakeSession([[DANFSE], [], [{'arquivo': b'%PDF-copia', 'baixado_em': datetime(2026, 11, 27)}]])
+
+    resposta = rota.ver_pdf_nfse('08711085000128', '30496', sessao, USUARIO)
+    assert resposta.body == b'%PDF-copia'
+    assert resposta.headers['x-nfse-origem'] == 'copia'
+
+
+def test_pdf_sem_copia_e_iss_fora_devolve_502(monkeypatch):
+    def falha(*_a):
+        raise rota.PdfIndisponivel('ISS fora')
+
+    monkeypatch.setattr(rota, 'baixar_pdf_oficial', falha)
+    with pytest.raises(HTTPException) as erro:
+        rota.ver_pdf_nfse('08711085000128', '30496', FakeSession([[DANFSE], [], []]), USUARIO)
+    assert erro.value.status_code == 502
+
+
+@pytest.mark.parametrize(('cnpj', 'numero'), [
+    ('12345678000199', '30496'),  # NF de fornecedor: não é do Contas a Receber
+    ('08711085000128', '../x'),
+])
+def test_pdf_so_de_nfs_do_hospital(cnpj, numero, monkeypatch):
+    monkeypatch.setattr(rota, 'baixar_pdf_oficial', lambda *a: pytest.fail('não deveria baixar'))
+    with pytest.raises(HTTPException) as erro:
+        rota.ver_pdf_nfse(cnpj, numero, FakeSession([[DANFSE]]), USUARIO)
+    assert erro.value.status_code == 404
+
+
+def test_pdf_de_nfs_inexistente_404(monkeypatch):
+    monkeypatch.setattr(rota, 'baixar_pdf_oficial', lambda *a: pytest.fail('não deveria baixar'))
+    with pytest.raises(HTTPException) as erro:
+        rota.ver_pdf_nfse('05613278000158', '1', FakeSession([[]]), USUARIO)
+    assert erro.value.status_code == 404
