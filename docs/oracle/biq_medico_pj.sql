@@ -1,6 +1,7 @@
 -- Conferência fiscal do extrato médico: vínculo médico (CRM) x PJ que emite a
 -- NFS-e (CNPJ). Postgres (schema api_prontocardio). DDL idempotente; o mesmo
--- SQL está na migration 20261130_083_biq_medico_pj.
+-- SQL é aplicado sob demanda (DDL_VINCULOS em
+-- routers/biq_conferencia_nfs.py) no primeiro vínculo salvo, sem migration.
 
 CREATE TABLE IF NOT EXISTS api_prontocardio.biq_medico_pj (
     id bigserial PRIMARY KEY,

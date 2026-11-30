@@ -79,6 +79,22 @@ SQL_NOTAS_SEM_SITUACAO = text(_SQL_NOTAS.format(
     join_situacao='',
 ))
 
+# DDL sob demanda (como as NFS-e manuais): sem migração Alembic, para não
+# deixar o banco compartilhado numa revisão que outras imagens da API não conhecem.
+DDL_VINCULOS = (
+    """CREATE TABLE IF NOT EXISTS api_prontocardio.biq_medico_pj (
+        id bigserial PRIMARY KEY,
+        crm varchar(20) NOT NULL,
+        cd_prestador integer,
+        nm_medico varchar(200) NOT NULL,
+        prestador_cnpj varchar(14) NOT NULL,
+        prestador varchar(200),
+        usuario_id integer,
+        atualizado_em timestamp NOT NULL DEFAULT timezone('America/Sao_Paulo', now()),
+        CONSTRAINT biq_medico_pj_crm_cnpj UNIQUE (crm, prestador_cnpj)
+    )""",
+)
+
 SQL_TABELA_VINCULOS = text(
     "SELECT to_regclass('api_prontocardio.biq_medico_pj') IS NOT NULL AS existe"
 )
@@ -266,6 +282,8 @@ def salvar_vinculo(vinculo: Vinculo, usuario_atual: ValidaUsuarioAtual, session:
         raise HTTPException(HTTPStatus.UNPROCESSABLE_ENTITY, 'CRM inválido.')
     if len(cnpj) not in (11, 14):
         raise HTTPException(HTTPStatus.UNPROCESSABLE_ENTITY, 'CNPJ/CPF do prestador inválido.')
+    for ddl in DDL_VINCULOS:
+        session.execute(text(ddl))
     novo_id = session.execute(SQL_UPSERT_VINCULO, {
         'crm': crm,
         'cd_prestador': vinculo.cd_prestador,

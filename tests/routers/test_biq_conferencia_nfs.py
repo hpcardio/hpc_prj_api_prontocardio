@@ -312,3 +312,33 @@ def test_notas_que_nao_fecham_continuam_divergentes():
     lin = conciliar(OUT26, [m], [a, b])['medicos'][0]
     assert (lin['status'], lin['nf'], lin['diferenca']) == ('divergente', '1, 2', -100.0)
     assert lin['outras_notas'] == []
+
+
+class _PostgresGravacao:
+    def __init__(self):
+        self.sqls = []
+        self.commits = 0
+
+    def execute(self, stmt, params=None):
+        self.sqls.append(str(stmt))
+        return _Res(42)
+
+    def commit(self):
+        self.commits += 1
+
+
+def test_salvar_vinculo_cria_tabela_sob_demanda_antes_do_upsert():
+    pg = _PostgresGravacao()
+    vinculo = rota.Vinculo(crm='99.006', prestador_cnpj='55.555.555/0001-55', nm_medico='ANA BEATRIZ TESTE')
+    r = rota.salvar_vinculo(vinculo, SimpleNamespace(id=7), pg)
+    assert r == {'id': 42, 'crm': '99006', 'prestador_cnpj': '55555555000155'}
+    assert 'CREATE TABLE IF NOT EXISTS api_prontocardio.biq_medico_pj' in pg.sqls[0]
+    assert 'INSERT INTO api_prontocardio.biq_medico_pj' in pg.sqls[1]
+    assert pg.commits == 1
+
+
+def test_conferencia_nao_adiciona_migracao_alembic():
+    from pathlib import Path  # noqa: PLC0415
+
+    versoes = Path(__file__).resolve().parents[2] / 'migrations' / 'versions'
+    assert not [p.name for p in versoes.glob('*.py') if 'biq_medico_pj' in p.name]
