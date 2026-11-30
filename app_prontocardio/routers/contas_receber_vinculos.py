@@ -18,14 +18,22 @@ apagado (pode ter outras remessas, NF e solicitação).
 """
 
 import json
+import logging
+import re
 from datetime import date, datetime
+from hashlib import sha256
 from http import HTTPStatus
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import bindparam, text
 
+from app_prontocardio.routers.contas_pagar_boletos import (
+    DDL_NFSE_PDF,
+    SQL_GUARDAR_PDF,
+    SQL_PDF_GUARDADO,
+)
 from app_prontocardio.routers.contas_pagar_nfse import (
     SessionOracle,
     SessionPostgres,
@@ -37,6 +45,12 @@ from app_prontocardio.routers.contas_receber import (
     remessas_mv,
 )
 from app_prontocardio.services.contas_receber_fluxo import dinheiro
+from app_prontocardio.services.nfse_pdf_fortaleza import (
+    PdfIndisponivel,
+    baixar_pdf_oficial,
+)
+
+logger = logging.getLogger('uvicorn.error')
 
 router = APIRouter(
     prefix='/app_glosas/financeiro/contas-a-receber',
@@ -388,3 +402,51 @@ def remover_nfse(cd_remessa: int, postgres: SessionPostgres, usuario: AcessoFlux
     _evento(postgres, usuario, 'protocolo_nfse', vinculo['id'], 'remover', dict(antes_linha), None)
     postgres.commit()
     return {'protocolo_id': vinculo['id'], 'removido': True}
+
+
+# ------------------------------------------------------- PDF da NFS emitida
+
+SQL_NFSE_DANFSE = text("""
+SELECT numero_nfse, codigo_verificacao_nfse, prestador_inscricao_municipal
+  FROM api_prontocardio.nfse_xml
+ WHERE prestador_cnpj = :cnpj AND numero_nfse = :numero
+ ORDER BY data_hora DESC NULLS LAST
+ LIMIT 1
+""")
+RE_NUMERO_NFSE = re.compile(r'^[0-9A-Za-z]{1,30}$')
+
+
+def _pdf(conteudo: bytes, cnpj: str, numero: str, origem: str) -> Response:
+    return Response(conteudo, media_type='application/pdf', headers={
+        'Content-Disposition': f'inline; filename="nfse-{cnpj}-{numero}.pdf"',
+        'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+        'X-NFSe-Origem': origem})
+
+
+@router.get('/nfse/{cnpj}/{numero}/pdf')
+def ver_pdf_nfse(cnpj: str, numero: str, postgres: SessionPostgres, _usuario: AcessoFluxo):
+    """PDF oficial (DANFSe) da NFS emitida pelo hospital/PA, baixado do ISS Fortaleza.
+
+    Usa a mesma cópia guardada do Contas a Pagar (contas_pagar_nfse_pdf) quando o
+    portal do ISS não responde. Só NFS dos prestadores do hospital.
+    """
+    cnpj = ''.join(ch for ch in cnpj if ch.isdigit())
+    if cnpj not in PRESTADORES_HOSPITAL or not RE_NUMERO_NFSE.match(numero):
+        raise HTTPException(HTTPStatus.NOT_FOUND, 'NFS não encontrada.')
+    nota = postgres.execute(SQL_NFSE_DANFSE, {'cnpj': cnpj, 'numero': numero}).mappings().first()
+    if nota is None:
+        raise HTTPException(HTTPStatus.NOT_FOUND, 'NFS não encontrada.')
+    chave = {'cnpj': cnpj, 'numero': numero}
+    postgres.execute(text(DDL_NFSE_PDF))
+    postgres.commit()
+    try:
+        conteudo = baixar_pdf_oficial(numero, nota['codigo_verificacao_nfse'], nota['prestador_inscricao_municipal'])
+    except PdfIndisponivel as exc:
+        guardado = postgres.execute(SQL_PDF_GUARDADO, chave).mappings().first()
+        if guardado is None:
+            raise HTTPException(HTTPStatus.BAD_GATEWAY, str(exc)) from exc
+        logger.warning('PDF da NFS %s/%s servido da cópia de %s: %s', cnpj, numero, guardado['baixado_em'], exc)
+        return _pdf(bytes(guardado['arquivo']), cnpj, numero, 'copia')
+    postgres.execute(SQL_GUARDAR_PDF, {**chave, 'arquivo': conteudo, 'sha256': sha256(conteudo).hexdigest()})
+    postgres.commit()
+    return _pdf(conteudo, cnpj, numero, 'iss')
