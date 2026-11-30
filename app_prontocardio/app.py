@@ -18,6 +18,7 @@ from app_prontocardio.routers import (
     autenticacao,
     biq,
     biq_admissoes_eletivas,
+    biq_conferencia_nfs,
     central_atendimento,
     contas_pagar,
     contas_pagar_boletos,
@@ -199,6 +200,7 @@ app.include_router(resultados_laboratoriais.router)
 app.include_router(faturamento_rede.router)
 app.include_router(biq.router)
 app.include_router(biq_admissoes_eletivas.router)
+app.include_router(biq_conferencia_nfs.router)
 app.include_router(farmacia.router)
 app.include_router(whatsapp.router)
 app.include_router(institucional.router)
