@@ -168,7 +168,7 @@ def test_sem_nota_e_notas_sem_medico():
 def test_pagamento_do_mv_preenche_data_e_banco():
     m = medico('ANA BEATRIZ TESTE', '99006', uti_1='1000')
     n = nota('55555555000155', '009', '1000', '980', 'CRM 99006 plantão OUT/26')
-    pagamentos = {('55555555000155', '9'): {'cd_con_pag': 1, 'dt_pagamento': '2026-12-10', 'banco': 'BANCO X - C/C 1'}}
+    pagamentos = {('55555555000155', '9'): [{'cd_con_pag': 1, 'vl_bruto_conta': 1000.0, 'dt_lancamento': '2026-12-01', 'dt_pagamento': '2026-12-10', 'banco': 'BANCO X - C/C 1'}]}
     lin = conciliar(OUT26, [m], [n], pagamentos=pagamentos)['medicos'][0]
     assert lin['dt_pagamento'] == '2026-12-10'
     assert lin['banco'] == 'BANCO X - C/C 1'
@@ -245,6 +245,7 @@ def _pedido():
 def test_rota_concilia_com_pagamento_do_mv():
     pg = _Postgres([_nota_pg(), _nota_pg(numero_nfse='10', situacao_portal='CANCELADA')])
     ora = _Oracle([{'cnpj': '55555555000155', 'nr_documento': '9', 'cd_con_pag': 42,
+                    'vl_bruto_conta': D('1000'), 'dt_lancamento': datetime(2026, 12, 1),
                     'dt_pagamento': datetime(2026, 12, 10), 'vl_pago': D('980'),
                     'ds_con_cor': 'C/C 1', 'nm_banco': 'BANCO X'}])
     r = rota.conferir(_pedido(), SimpleNamespace(id=1), pg, ora)
@@ -342,3 +343,34 @@ def test_conferencia_nao_adiciona_migracao_alembic():
 
     versoes = Path(__file__).resolve().parents[2] / 'migrations' / 'versions'
     assert not [p.name for p in versoes.glob('*.py') if 'biq_medico_pj' in p.name]
+
+
+def test_numero_repetido_pela_pj_nao_pega_titulo_antigo():
+    # A PJ repetiu o número 1: o título de outubro (outro valor, pago antes da emissão) não é desta nota.
+    m = medico('ANA BEATRIZ TESTE', '99006', uti_1='23399.76')
+    n = nota('55555555000155', '1', '23399.76', '22697.77', 'CRM 99006 plantão OUT/26', emissao=date(2026, 11, 26))
+    antigo = {'cd_con_pag': 107305, 'vl_bruto_conta': 7056.0, 'dt_lancamento': '2026-10-20', 'dt_pagamento': '2026-10-20', 'banco': 'BANCO X'}
+    lin = conciliar(OUT26, [m], [n], pagamentos={('55555555000155', '1'): [antigo]})['medicos'][0]
+    assert lin['status'] == 'conferido'
+    assert (lin['dt_pagamento'], lin['banco']) == (None, None)
+    assert lin['notas'][0]['pagamento'] is None
+
+
+def test_escolhe_o_titulo_do_mesmo_valor_entre_numeros_repetidos():
+    m = medico('ANA BEATRIZ TESTE', '99006', uti_1='23399.76')
+    n = nota('55555555000155', '1', '23399.76', '22697.77', 'CRM 99006 plantão OUT/26', emissao=date(2026, 11, 26))
+    antigo = {'cd_con_pag': 1, 'vl_bruto_conta': 7056.0, 'dt_lancamento': '2026-10-20', 'dt_pagamento': '2026-10-20', 'banco': 'BANCO X'}
+    atual = {'cd_con_pag': 2, 'vl_bruto_conta': 23399.76, 'dt_lancamento': '2026-12-02', 'dt_pagamento': '2026-12-15', 'banco': 'BANCO Y'}
+    lin = conciliar(OUT26, [m], [n], pagamentos={('55555555000155', '1'): [antigo, atual]})['medicos'][0]
+    assert (lin['dt_pagamento'], lin['banco']) == ('2026-12-15', 'BANCO Y')
+    assert lin['notas'][0]['pagamento']['cd_con_pag'] == 2
+
+
+def test_sem_valor_igual_aceita_unico_titulo_lancado_apos_a_emissao():
+    m = medico('ANA BEATRIZ TESTE', '99006', uti_1='1000')
+    n = nota('55555555000155', '9', '1000', '980', 'CRM 99006 plantão OUT/26', emissao=date(2026, 11, 26))
+    # valor no MV lançado líquido (980), mas depois da emissão: é da nota.
+    titulo = {'cd_con_pag': 3, 'vl_bruto_conta': 980.0, 'dt_lancamento': '2026-11-25', 'dt_pagamento': None, 'banco': None}
+    lin = conciliar(OUT26, [m], [n], pagamentos={('55555555000155', '9'): [titulo]})['medicos'][0]
+    assert lin['notas'][0]['pagamento']['cd_con_pag'] == 3
+    assert lin['dt_pagamento'] is None

@@ -318,8 +318,42 @@ def chave_documento(valor) -> str:
     return somente_digitos(valor).lstrip('0')
 
 
+TOLERANCIA_LANCAMENTO_DIAS = 3
+
+
+def escolher_titulo(nota: Nota, titulos) -> dict | None:
+    """Título do MV desta NFS-e entre os do mesmo fornecedor + número.
+
+    A PJ pode repetir o número (outra série/município): vale o título com o
+    mesmo bruto; sem bruto igual, o lançado a partir da emissão da nota
+    (tolerância de 3 dias). Título anterior à nota nunca é dela.
+    """
+    if not titulos:
+        return None
+    if isinstance(titulos, dict):
+        titulos = [titulos]
+    mesmo_valor = [
+        t for t in titulos
+        if t.get('vl_bruto_conta') is not None
+        and abs(dinheiro(t['vl_bruto_conta']) - nota.valor_servicos) <= TOLERANCIA
+    ]
+    if mesmo_valor:
+        return mesmo_valor[-1]
+    if nota.data_emissao is None:
+        return None
+    limite = date.fromordinal(nota.data_emissao.toordinal() - TOLERANCIA_LANCAMENTO_DIAS)
+    depois = [
+        t for t in titulos
+        if t.get('dt_lancamento') and date.fromisoformat(str(t['dt_lancamento'])[:10]) >= limite
+    ]
+    return depois[0] if len(depois) == 1 else None
+
+
 def _nota_json(nota: Nota, pagamentos: dict) -> dict:
-    pagamento = pagamentos.get((nota.prestador_cnpj, chave_documento(nota.numero_nfse)))
+    titulo = escolher_titulo(nota, pagamentos.get((nota.prestador_cnpj, chave_documento(nota.numero_nfse))))
+    pagamento = (
+        {k: titulo.get(k) for k in ('cd_con_pag', 'dt_pagamento', 'vl_pago', 'banco')} if titulo else None
+    )
     return {
         'chave': nota.chave,
         'prestador_cnpj': nota.prestador_cnpj,
