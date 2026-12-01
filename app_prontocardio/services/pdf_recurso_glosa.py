@@ -18,16 +18,88 @@ from reportlab.platypus import (
 )
 from sqlalchemy import select
 
-from app_prontocardio.models import ProcessoRecursoGlosa
+from app_prontocardio.models import (
+    EmpresaEmissora,
+    PrazoRecursoConvenio,
+    ProcessoRecursoGlosa,
+)
 
 CENTAVOS = Decimal('0.01')
 TAMANHO_COMPETENCIA = 7
 FUNDO_CABECALHO = colors.HexColor('#ffff99')
 CNPJ_PRESTADOR = '08.711.085/0001-28'
 NOME_PRESTADOR = 'HOSPITAL PRONTOCARDIO'
+FONE_FATURAMENTO = '(85) 3466. 3011'
 CONTATO_FATURAMENTO = (
-    'Maria Letícia (85) 3466. 3011 | faturamento.pronto@gmail.com'
+    f'Faturamento {FONE_FATURAMENTO} | faturamento.pronto@gmail.com'
 )
+TAMANHO_CNPJ = 14
+
+
+def formatar_cnpj(valor) -> str:
+    digitos = ''.join(c for c in str(valor or '') if c.isdigit())
+    if len(digitos) != TAMANHO_CNPJ:
+        return str(valor or '').strip()
+    return (
+        f'{digitos[:2]}.{digitos[2:5]}.{digitos[5:8]}/'
+        f'{digitos[8:12]}-{digitos[12:]}'
+    )
+
+
+def contato_recurso_usuario(usuario) -> str:
+    """PESSOA / FONE / E-MAIL do cabeçalho: quem está logado gerando o PDF."""
+    nome = str(getattr(usuario, 'nome', '') or '').strip()
+    email = str(getattr(usuario, 'email', '') or '').strip()
+    if not nome and not email:
+        return CONTATO_FATURAMENTO
+    partes = [f'{nome} {FONE_FATURAMENTO}'.strip()]
+    if email:
+        partes.append(email)
+    return ' | '.join(partes)
+
+
+def _chave_convenio(valor) -> str:
+    return ' '.join(str(valor or '').split()).casefold()
+
+
+def cnpj_recurso_convenio(session, cards: list[dict]) -> str:
+    """CNPJ do cabeçalho conforme a Configuração por Convênio.
+
+    Usa o convênio do primeiro item (o mesmo que define o layout do PDF),
+    casando pelo código do convênio e, na falta dele, pelo nome. Sem empresa
+    configurada, mantém o CNPJ padrão do hospital.
+    """
+    itens = [
+        item
+        for card in cards
+        for paciente in card.get('pacientes') or []
+        for item in paciente.get('itens') or []
+    ]
+    primeiro = itens[0] if itens else {}
+    card = cards[0] if cards else {}
+    cd_convenio = primeiro.get('cd_convenio') or card.get('cd_convenio')
+    nome = primeiro.get('nm_convenio') or card.get('convenio')
+    linhas = session.execute(
+        select(
+            PrazoRecursoConvenio.cd_convenio,
+            PrazoRecursoConvenio.convenio,
+            EmpresaEmissora.cnpj,
+        ).join(
+            EmpresaEmissora,
+            EmpresaEmissora.id == PrazoRecursoConvenio.empresa_emissora_id,
+        )
+    ).all()
+    por_codigo = {cd: cnpj for cd, _, cnpj in linhas}
+    por_nome = {_chave_convenio(conv): cnpj for _, conv, cnpj in linhas}
+    cnpj = None
+    if cd_convenio is not None:
+        try:
+            cnpj = por_codigo.get(int(cd_convenio))
+        except (TypeError, ValueError):
+            cnpj = None
+    if cnpj is None and nome:
+        cnpj = por_nome.get(_chave_convenio(nome))
+    return formatar_cnpj(cnpj) if cnpj else CNPJ_PRESTADOR
 
 
 def preencher_processo_recurso_issec(session, cards: list[dict]) -> None:
@@ -248,7 +320,12 @@ def _paragrafo(valor, estilo: ParagraphStyle) -> Paragraph:
     return Paragraph(escape(str(valor or '-')).replace('\n', '<br/>'), estilo)
 
 
-def gerar_pdf_recurso_glosa(cards: dict | list[dict]) -> bytes:
+def gerar_pdf_recurso_glosa(
+    cards: dict | list[dict],
+    *,
+    cnpj_prestador: str | None = None,
+    contato: str | None = None,
+) -> bytes:
     cards_processo = cards if isinstance(cards, list) else [cards]
     linhas = [
         linha
@@ -307,7 +384,7 @@ def gerar_pdf_recurso_glosa(cards: dict | list[dict]) -> bytes:
             if is_fusex
             else 'Recurso de Glosa CAFAZ'
             if is_cafaz
-            else 'Recurso de Glosa IPM'
+            else f'Recurso de Glosa {convenio}'
         ),
         author=NOME_PRESTADOR,
     )
@@ -346,7 +423,7 @@ def gerar_pdf_recurso_glosa(cards: dict | list[dict]) -> bytes:
                     if is_fusex
                     else f'RECURSO DE GLOSA CAFAZ {data_recurso.year}'
                     if is_cafaz
-                    else f'RECURSO DE GLOSA IPM {data_recurso.year}'
+                    else f'RECURSO DE GLOSA {convenio} {data_recurso.year}'
                 ),
                 estilo_titulo,
             )
@@ -374,7 +451,8 @@ def gerar_pdf_recurso_glosa(cards: dict | list[dict]) -> bytes:
                     vazio, vazio, vazio,
                 ],
                 [
-                    _paragrafo(CNPJ_PRESTADOR, estilo), vazio,
+                    _paragrafo(cnpj_prestador or CNPJ_PRESTADOR, estilo),
+                    vazio,
                     _paragrafo(NOME_PRESTADOR, estilo),
                     vazio, vazio, vazio, vazio, vazio, vazio,
                     vazio, vazio, vazio,
@@ -391,7 +469,7 @@ def gerar_pdf_recurso_glosa(cards: dict | list[dict]) -> bytes:
                     vazio, vazio,
                 ],
                 [
-                    _paragrafo(CONTATO_FATURAMENTO, estilo),
+                    _paragrafo(contato or CONTATO_FATURAMENTO, estilo),
                     vazio, vazio, vazio, vazio, vazio,
                     _paragrafo(_formatar_data(data_recurso), estilo),
                     vazio, vazio,
@@ -430,7 +508,7 @@ def gerar_pdf_recurso_glosa(cards: dict | list[dict]) -> bytes:
                     ),
                 ],
                 [
-                    _paragrafo(CNPJ_PRESTADOR, estilo),
+                    _paragrafo(cnpj_prestador or CNPJ_PRESTADOR, estilo),
                     _paragrafo(NOME_PRESTADOR, estilo),
                     _paragrafo(
                         _formatar_data(data_pagamento) if is_issec else '',
@@ -446,7 +524,7 @@ def gerar_pdf_recurso_glosa(cards: dict | list[dict]) -> bytes:
                     ),
                 ],
                 [
-                    _paragrafo(CONTATO_FATURAMENTO, estilo),
+                    _paragrafo(contato or CONTATO_FATURAMENTO, estilo),
                     _paragrafo(_formatar_data(data_recurso), estilo),
                     _paragrafo(
                         _formatar_reais(total_recurso),

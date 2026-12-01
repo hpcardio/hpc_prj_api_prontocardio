@@ -848,6 +848,14 @@ class PrazoRecursoConvenio:
         default=True,
         server_default=text('true'),
     )
+    empresa_emissora_id: Mapped[int | None] = mapped_column(
+        ForeignKey(
+            f'{settings.POSTGRES_SCHEMA}.empresas_emissoras.id',
+            ondelete='SET NULL',
+        ),
+        nullable=True,
+        default=None,
+    )
     data_atualizacao: Mapped[datetime] = mapped_column(
         init=False,
         server_default=text("timezone('America/Sao_Paulo', now())"),

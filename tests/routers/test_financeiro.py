@@ -677,11 +677,18 @@ def test_endpoint_gera_pdf_consolidado_por_processo(
     monkeypatch.setattr(
         financeiro,
         'gerar_pdf_recurso_glosa',
-        lambda cards_recebidos: (
+        lambda cards_recebidos, **kwargs: (
             b'%PDF-1.7\nrecurso'
             if cards_recebidos == [card]
+            and kwargs['cnpj_prestador'] == '08.711.085/0001-28'
+            and kwargs['contato'].startswith(usuario_teste.nome)
             else b''
         ),
+    )
+    monkeypatch.setattr(
+        financeiro,
+        'cnpj_recurso_convenio',
+        lambda _session, _cards: '08.711.085/0001-28',
     )
 
     response = financeiro.gerar_pdf_recurso_follow_up(

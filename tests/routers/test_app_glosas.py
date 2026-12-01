@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects import oracle
 
 from app_prontocardio.models import (
+    EmpresaEmissora,
     ModelContaAtendimento,
     PrazoRecursoConvenio,
     RegistroGlosa,
@@ -375,8 +376,11 @@ def test_pdf_da_triagem_usa_mesmo_gerador_e_inclui_lote(
     )
     cards_recebidos = []
 
-    def gerar_pdf_fake(cards):
+    cabecalho = {}
+
+    def gerar_pdf_fake(cards, **kwargs):
         cards_recebidos.extend(cards)
+        cabecalho.update(kwargs)
         return b'%PDF-1.7\ntriagem'
 
     monkeypatch.setattr(
@@ -397,6 +401,10 @@ def test_pdf_da_triagem_usa_mesmo_gerador_e_inclui_lote(
     assert item['conta'] == registro.conta
     assert item['registro_recusa'].id == registro.id
     assert item['numero_lote'] == 'LOTE-MAIDA-42'
+    assert cabecalho['cnpj_prestador'] == '08.711.085/0001-28'
+    assert cabecalho['contato'].startswith(usuario_teste.nome)
+    assert usuario_teste.email in cabecalho['contato']
+    assert 'Maria' not in cabecalho['contato']
     assert response.body == b'%PDF-1.7\ntriagem'
     assert response.headers['content-disposition'] == (
         'inline; filename="recurso-glosa-proc-triagem-2026.pdf"'
@@ -428,7 +436,7 @@ def test_pdf_da_triagem_consolida_processos_do_mesmo_paciente(
 
     cards_recebidos = []
 
-    def gerar_pdf_fake(cards):
+    def gerar_pdf_fake(cards, **kwargs):
         cards_recebidos.extend(cards)
         return b'%PDF-1.7\npaciente'
 
@@ -1526,3 +1534,129 @@ def test_atualizar_glosa_reativa_estado_sujo_do_payload(cliente, token_teste):
     assert response.status_code == HTTPStatus.OK
     assert response.json()['descricao_glosa'] == 'descricao atualizada'
     assert response.json()['sn_ativo'] == 'true'
+
+
+def test_prazos_por_convenio_guardam_empresa_do_pdf_de_recurso(
+    session,
+    usuario_teste,
+):
+    empresa = EmpresaEmissora(
+        cnpj='05613278000158',
+        razao_social='PRONTOCARDIO PRONTOATENDIMENTO CARDIOLOGICO LTDA',
+        usuario_criacao_id=usuario_teste.id,
+        usuario_atualizacao_id=usuario_teste.id,
+    )
+    session.add(empresa)
+    prazo_existente = PrazoRecursoConvenio(
+        cd_convenio=11, convenio='CAMED', dias_para_recurso=10
+    )
+    prazo_existente.data_atualizacao = datetime.now()
+    session.add(prazo_existente)
+    session.commit()
+
+    resposta = salvar_prazos_recurso_convenio(
+        [
+            PrazoRecursoConvenioInput(
+                cd_convenio=11,
+                convenio='CAMED',
+                dias_para_recurso=10,
+                empresa_emissora_id=empresa.id,
+            )
+        ],
+        usuario_teste,
+        session,
+    )
+    assert resposta['convenios'][0]['empresa_emissora_id'] == empresa.id
+    assert resposta['empresas'] == [
+        {
+            'id': empresa.id,
+            'cnpj': '05.613.278/0001-58',
+            'razao_social': 'PRONTOCARDIO PRONTOATENDIMENTO CARDIOLOGICO LTDA',
+        }
+    ]
+
+    # Payload sem o campo (tela antiga) não apaga a empresa escolhida.
+    salvar_prazos_recurso_convenio(
+        [
+            PrazoRecursoConvenioInput(
+                cd_convenio=11, convenio='CAMED', dias_para_recurso=15
+            )
+        ],
+        usuario_teste,
+        session,
+    )
+    prazo = session.scalar(
+        select(PrazoRecursoConvenio).where(
+            PrazoRecursoConvenio.cd_convenio == 11  # noqa: PLR2004
+        )
+    )
+    assert prazo.empresa_emissora_id == empresa.id
+
+    with pytest.raises(HTTPException) as erro:
+        salvar_prazos_recurso_convenio(
+            [
+                PrazoRecursoConvenioInput(
+                    cd_convenio=11,
+                    convenio='CAMED',
+                    dias_para_recurso=15,
+                    empresa_emissora_id=999999,
+                )
+            ],
+            usuario_teste,
+            session,
+        )
+    assert erro.value.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+
+
+def test_pdf_da_triagem_usa_cnpj_configurado_para_o_convenio(
+    session,
+    usuario_teste,
+    monkeypatch,
+):
+    empresa = EmpresaEmissora(
+        cnpj='05613278000158',
+        razao_social='PRONTOCARDIO PRONTOATENDIMENTO CARDIOLOGICO LTDA',
+        usuario_criacao_id=usuario_teste.id,
+        usuario_atualizacao_id=usuario_teste.id,
+    )
+    session.add(empresa)
+    session.commit()
+    prazo = PrazoRecursoConvenio(
+        cd_convenio=11,
+        convenio='CAMED',
+        dias_para_recurso=10,
+        empresa_emissora_id=empresa.id,
+    )
+    prazo.data_atualizacao = datetime.now()
+    session.add(prazo)
+    session.commit()
+    registrar_glosa(
+        RegistroGlosaCreate(
+            **registro_glosa_payload(
+                cd_convenio=11,
+                convenio='CAMED',
+                processo_controle_fatura_gab='19798588',
+            )
+        ),
+        usuario_teste,
+        session,
+    )
+    cabecalho = {}
+
+    def gerar_pdf_fake(cards, **kwargs):
+        cabecalho.update(kwargs)
+        return b'%PDF-1.7\ncamed'
+
+    monkeypatch.setattr(
+        'app_prontocardio.routers.app_glosas.gerar_pdf_recurso_glosa',
+        gerar_pdf_fake,
+    )
+
+    gerar_pdf_recurso_triagem(
+        usuario_atual=usuario_teste,
+        session=session,
+        processo_original='19798588',
+        download=False,
+    )
+
+    assert cabecalho['cnpj_prestador'] == '05.613.278/0001-58'
