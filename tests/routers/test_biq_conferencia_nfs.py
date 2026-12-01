@@ -17,6 +17,7 @@ from app_prontocardio.services.conferencia_nfs_medicos import (
     janela_emissao,
     meses_citados,
     nome_bate,
+    parece_servico_medico,
     ratear_liquido,
 )
 
@@ -158,9 +159,11 @@ def test_nota_de_pj_com_dois_medicos_rateia_quando_a_soma_fecha():
 
 def test_sem_nota_e_notas_sem_medico():
     m = medico('ANA BEATRIZ TESTE', '99006', uti_1='1000')
-    solta = nota('77777777000177', '3', '250', '250', 'fornecimento de material OUT/26', prestador='OUTRO LTDA')
-    r = conciliar(OUT26, [m], [solta])
+    solta = nota('77777777000177', '3', '250', '250', 'PLANTÃO UTI OUT/26 sem nome', prestador='CLINICA X LTDA')
+    material = nota('88888888000188', '4', '900', '900', 'fornecimento de material de escritório OUT/26', prestador='PAPELARIA LTDA')
+    r = conciliar(OUT26, [m], [solta, material])
     assert r['medicos'][0]['status'] == 'sem_nf'
+    # Nota de fornecedor não médico não polui a lista.
     assert [n['numero_nfse'] for n in r['notas_sem_medico']] == ['3']
     assert r['totais']['por_status']['sem_nf'] == 1
 
@@ -168,7 +171,7 @@ def test_sem_nota_e_notas_sem_medico():
 def test_pagamento_do_mv_preenche_data_e_banco():
     m = medico('ANA BEATRIZ TESTE', '99006', uti_1='1000')
     n = nota('55555555000155', '009', '1000', '980', 'CRM 99006 plantão OUT/26')
-    pagamentos = {('55555555000155', '9'): {'cd_con_pag': 1, 'dt_pagamento': '2026-12-10', 'banco': 'BANCO X - C/C 1'}}
+    pagamentos = {('55555555000155', '9'): [{'cd_con_pag': 1, 'vl_bruto_conta': 1000.0, 'dt_lancamento': '2026-12-01', 'dt_pagamento': '2026-12-10', 'banco': 'BANCO X - C/C 1'}]}
     lin = conciliar(OUT26, [m], [n], pagamentos=pagamentos)['medicos'][0]
     assert lin['dt_pagamento'] == '2026-12-10'
     assert lin['banco'] == 'BANCO X - C/C 1'
@@ -245,6 +248,7 @@ def _pedido():
 def test_rota_concilia_com_pagamento_do_mv():
     pg = _Postgres([_nota_pg(), _nota_pg(numero_nfse='10', situacao_portal='CANCELADA')])
     ora = _Oracle([{'cnpj': '55555555000155', 'nr_documento': '9', 'cd_con_pag': 42,
+                    'vl_bruto_conta': D('1000'), 'dt_lancamento': datetime(2026, 12, 1),
                     'dt_pagamento': datetime(2026, 12, 10), 'vl_pago': D('980'),
                     'ds_con_cor': 'C/C 1', 'nm_banco': 'BANCO X'}])
     r = rota.conferir(_pedido(), SimpleNamespace(id=1), pg, ora)
@@ -342,3 +346,80 @@ def test_conferencia_nao_adiciona_migracao_alembic():
 
     versoes = Path(__file__).resolve().parents[2] / 'migrations' / 'versions'
     assert not [p.name for p in versoes.glob('*.py') if 'biq_medico_pj' in p.name]
+
+
+def test_numero_repetido_pela_pj_nao_pega_titulo_antigo():
+    # A PJ repetiu o número 1: o título de outubro (outro valor, pago antes da emissão) não é desta nota.
+    m = medico('ANA BEATRIZ TESTE', '99006', uti_1='23399.76')
+    n = nota('55555555000155', '1', '23399.76', '22697.77', 'CRM 99006 plantão OUT/26', emissao=date(2026, 11, 26))
+    antigo = {'cd_con_pag': 107305, 'vl_bruto_conta': 7056.0, 'dt_lancamento': '2026-10-20', 'dt_pagamento': '2026-10-20', 'banco': 'BANCO X'}
+    lin = conciliar(OUT26, [m], [n], pagamentos={('55555555000155', '1'): [antigo]})['medicos'][0]
+    assert lin['status'] == 'conferido'
+    assert (lin['dt_pagamento'], lin['banco']) == (None, None)
+    assert lin['notas'][0]['pagamento'] is None
+
+
+def test_escolhe_o_titulo_do_mesmo_valor_entre_numeros_repetidos():
+    m = medico('ANA BEATRIZ TESTE', '99006', uti_1='23399.76')
+    n = nota('55555555000155', '1', '23399.76', '22697.77', 'CRM 99006 plantão OUT/26', emissao=date(2026, 11, 26))
+    antigo = {'cd_con_pag': 1, 'vl_bruto_conta': 7056.0, 'dt_lancamento': '2026-10-20', 'dt_pagamento': '2026-10-20', 'banco': 'BANCO X'}
+    atual = {'cd_con_pag': 2, 'vl_bruto_conta': 23399.76, 'dt_lancamento': '2026-12-02', 'dt_pagamento': '2026-12-15', 'banco': 'BANCO Y'}
+    lin = conciliar(OUT26, [m], [n], pagamentos={('55555555000155', '1'): [antigo, atual]})['medicos'][0]
+    assert (lin['dt_pagamento'], lin['banco']) == ('2026-12-15', 'BANCO Y')
+    assert lin['notas'][0]['pagamento']['cd_con_pag'] == 2
+
+
+def test_sem_valor_igual_aceita_unico_titulo_lancado_apos_a_emissao():
+    m = medico('ANA BEATRIZ TESTE', '99006', uti_1='1000')
+    n = nota('55555555000155', '9', '1000', '980', 'CRM 99006 plantão OUT/26', emissao=date(2026, 11, 26))
+    # valor no MV lançado líquido (980), mas depois da emissão: é da nota.
+    titulo = {'cd_con_pag': 3, 'vl_bruto_conta': 980.0, 'dt_lancamento': '2026-11-25', 'dt_pagamento': None, 'banco': None}
+    lin = conciliar(OUT26, [m], [n], pagamentos={('55555555000155', '9'): [titulo]})['medicos'][0]
+    assert lin['notas'][0]['pagamento']['cd_con_pag'] == 3
+    assert lin['dt_pagamento'] is None
+
+
+@pytest.mark.parametrize(('disc', 'prestador', 'esperado'), [
+    ('SERVIÇOS MÉDICOS PRESTADOS - PLANTÃO UTI OUT/26', 'PJ LTDA', True),
+    ('Referente aos plantões médico em Outubro 2026.', 'W F SERVICOS MEDICOS LTDA', True),
+    ('Serviços médicos prestados Dr Carlos', 'EXCELLENCE SERVICOS MEDICOS', True),
+    ('SERVICO REFERENTE LOCACAO DE 2 LUMIFY SYSTEM', 'TECNOLIFE EQUIPAMENTOS MEDICOS LTDA', False),
+    ('ESTE PAGAMENTO REFERE-SE AO CONTRATO N0H7YV FIRMADO COM A EMPRESA', 'HAPVIDA ASSISTENCIA MEDICA S.A.', False),
+    ('Serviço manutenção preventiva e corretiva no grupo gerador', 'SOLUTER SERVICE ELETRICIDADE LTDA', False),
+    ('fornecimento de material de escritório', 'PAPELARIA LTDA', False),
+])
+def test_parece_servico_medico(disc, prestador, esperado):
+    assert parece_servico_medico(nota('1', '1', '1', '1', disc, prestador=prestador)) is esperado
+
+
+def test_notas_sem_mes_que_nao_fecham_nao_viram_nf_do_extrato():
+    # PJ emitiu em novembro notas de outro serviço (repasse) sem citar mês: o médico fica sem NF.
+    m = medico('PAULO TESTE PONTE', '99010', uti_3='15228', emergencia='14377.92')
+    disc = 'Serviços MÉDICOS prestados no Hospital. DR PAULO TESTE PONTE CRM: 99.010'
+    notas = [
+        nota('60000000000100', '46', '113134.83', '102783.01', disc, emissao=date(2026, 11, 12)),
+        nota('60000000000100', '47', '1500', '1362.75', disc, emissao=date(2026, 11, 12)),
+        nota('60000000000100', '48', '30557.20', '27761.23', disc, emissao=date(2026, 11, 16)),
+    ]
+    r = conciliar(OUT26, [m], notas)
+    lin = r['medicos'][0]
+    assert (lin['status'], lin['nf'], lin['valor_liquido'], lin['criterio']) == ('sem_nf', None, None, None)
+    assert [n['numero_nfse'] for n in lin['outras_notas']] == ['46', '47', '48']
+    assert r['totais']['valor_liquido'] == 0.0
+    assert r['notas_sem_medico'] == []
+
+
+def test_nota_sem_mes_proxima_do_extrato_continua_divergente():
+    m = medico('ANA BEATRIZ TESTE', '99006', uti_1='1000')
+    n = nota('55555555000155', '9', '1050', '1029', 'CRM 99006 plantão', emissao=date(2026, 11, 5))
+    lin = conciliar(OUT26, [m], [n])['medicos'][0]
+    assert (lin['status'], lin['nf'], lin['diferenca']) == ('divergente', '9', 50.0)
+
+
+def test_nota_que_cita_a_competencia_conta_mesmo_sem_fechar():
+    m = medico('ANA BEATRIZ TESTE', '99006', uti_1='1000')
+    cita = nota('55555555000155', '9', '1500', '1470', 'CRM 99006 plantão OUT/26', emissao=date(2026, 11, 5))
+    sem_mes = nota('55555555000155', '10', '9000', '8800', 'CRM 99006 serviços', emissao=date(2026, 11, 5))
+    lin = conciliar(OUT26, [m], [cita, sem_mes])['medicos'][0]
+    assert (lin['status'], lin['nf']) == ('divergente', '9')
+    assert [n['numero_nfse'] for n in lin['outras_notas']] == ['10']

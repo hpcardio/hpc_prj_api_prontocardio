@@ -25,6 +25,7 @@ TOLERANCIA = Decimal('0.01')
 MIN_PARTES_NOME = 2
 ANO_DOIS_DIGITOS = 2
 MAX_NOTAS_COMBINACAO = 8
+PROXIMIDADE_SEM_MES = Decimal('0.10')
 
 CRITERIO_VINCULO = 'vinculo'
 CRITERIO_CRM = 'crm'
@@ -43,6 +44,10 @@ MESES = {
     5: ('MAI', 'MAIO'), 6: ('JUN', 'JUNHO'), 7: ('JUL', 'JULHO'), 8: ('AGO', 'AGOSTO'),
     9: ('SET', 'SETEMBRO'), 10: ('OUT', 'OUTUBRO'), 11: ('NOV', 'NOVEMBRO'), 12: ('DEZ', 'DEZEMBRO'),
 }
+# Notas sem médico listadas na tela: só as que parecem de serviço médico (o resto
+# da janela são NFS-e tomadas de outros fornecedores do hospital).
+RE_SERVICO_MEDICO = re.compile(r'\b(PLANTA\w*|PLANTO\w*|SERVICOS? MEDIC\w*|CRM|DRA?|MEDICO PLANTONISTA|INCENTIVO EMERGENCIA)\b')
+RE_NAO_MEDICO = re.compile(r'\b(LOCACAO|EQUIPAMENTOS?|MANUTENC\w*|GERADOR|CONTRATO N\w*|ASSISTENCIA MEDICA S A)\b')
 RE_CRM = re.compile(r'CRM\W{0,6}(?:CE\W{0,3})?(\d[\d.\s]{2,9}\d)')
 
 
@@ -81,6 +86,11 @@ def meses_citados(discriminacao: str) -> set[tuple[int, int]]:
     for mes, ano in re.findall(r'\b(0?[1-9]|1[0-2])\s(20\d{2})\b', texto):
         citados.add((int(ano), int(mes)))
     return citados
+
+
+def parece_servico_medico(nota: 'Nota') -> bool:
+    texto = normalizar(f'{nota.discriminacao} {nota.prestador}')
+    return bool(RE_SERVICO_MEDICO.search(texto)) and not RE_NAO_MEDICO.search(texto)
 
 
 def crms_citados(discriminacao: str) -> set[str]:
@@ -232,10 +242,10 @@ def conciliar(
     linhas = []
     for i, medico in enumerate(medicos):
         lista, criterio = achados[i]
-        linhas.append(_linha(medico, lista, criterio, medicos_por_nota, medicos, pagamentos))
+        linhas.append(_linha(medico, lista, criterio, medicos_por_nota, medicos, pagamentos, competencia))
 
     usadas = set(medicos_por_nota)
-    sem_medico = [_nota_json(n, pagamentos) for n in notas if n.chave not in usadas]
+    sem_medico = [_nota_json(n, pagamentos) for n in notas if n.chave not in usadas and parece_servico_medico(n)]
     return {
         'competencia': competencia.strftime('%Y-%m'),
         'colunas': list(COLUNAS),
@@ -245,27 +255,44 @@ def conciliar(
     }
 
 
-def separar_notas_do_extrato(lista: list[Nota], total: Decimal) -> tuple[list[Nota], list[Nota]]:
-    """Se a soma das notas não fecha, usa o subconjunto que fecha no total do extrato.
+def _soma(notas) -> Decimal:
+    return sum((n.valor_servicos for n in notas), ZERO)
 
-    Ex.: a PJ emitiu a nota dos plantões e outra de incentivo; só a primeira é
-    do extrato. A outra volta em ``outras_notas`` para o financeiro ver.
+
+def separar_notas_do_extrato(lista: list[Nota], total: Decimal, competencia: date | None = None) -> tuple[list[Nota], list[Nota]]:
+    """Notas da PJ que são do extrato; as demais voltam em ``outras_notas`` (não somadas).
+
+    1. A soma de todas fecha no total: todas.
+    2. Um subconjunto fecha (ex.: plantões + uma nota de incentivo): o subconjunto.
+    3. Nada fecha: só as que citam a competência. Sem nenhuma que cite, todas
+       contam (divergência) apenas se a soma estiver perto do extrato
+       (``PROXIMIDADE_SEM_MES``); senão são de outro serviço da PJ (ex.: repasse
+       de produção emitido no mesmo mês) e o médico fica sem NF.
     """
-    if len(lista) <= 1 or abs(sum((n.valor_servicos for n in lista), ZERO) - total) <= TOLERANCIA:
+    if not lista or abs(_soma(lista) - total) <= TOLERANCIA:
         return lista, []
-    if len(lista) > MAX_NOTAS_COMBINACAO:
+    if 1 < len(lista) <= MAX_NOTAS_COMBINACAO:
+        for tamanho in range(len(lista) - 1, 0, -1):
+            for grupo in combinations(lista, tamanho):
+                if abs(_soma(grupo) - total) <= TOLERANCIA:
+                    chaves = {n.chave for n in grupo}
+                    return list(grupo), [n for n in lista if n.chave not in chaves]
+    if competencia is not None:
+        alvo = (competencia.year, competencia.month)
+        citam = [n for n in lista if alvo in meses_citados(n.discriminacao)]
+        if citam:
+            chaves = {n.chave for n in citam}
+            return citam, [n for n in lista if n.chave not in chaves]
+    if total > ZERO and abs(_soma(lista) - total) <= total * PROXIMIDADE_SEM_MES:
         return lista, []
-    for tamanho in range(len(lista) - 1, 0, -1):
-        for grupo in combinations(lista, tamanho):
-            if abs(sum((n.valor_servicos for n in grupo), ZERO) - total) <= TOLERANCIA:
-                chaves = {n.chave for n in grupo}
-                return list(grupo), [n for n in lista if n.chave not in chaves]
-    return lista, []
+    return [], lista
 
 
-def _linha(medico, lista, criterio, medicos_por_nota, medicos, pagamentos) -> dict:
+def _linha(medico, lista, criterio, medicos_por_nota, medicos, pagamentos, competencia=None) -> dict:
     total = medico.total
-    lista, outras = separar_notas_do_extrato(lista, total)
+    lista, outras = separar_notas_do_extrato(lista, total, competencia)
+    if not lista:
+        criterio = None
     compartilhadas = [n for n in lista if len(medicos_por_nota.get(n.chave, [])) > 1]
     bruto_nf = sum((n.valor_servicos for n in lista), ZERO)
     liquido_nf = sum((n.valor_liquido for n in lista), ZERO)
@@ -318,8 +345,42 @@ def chave_documento(valor) -> str:
     return somente_digitos(valor).lstrip('0')
 
 
+TOLERANCIA_LANCAMENTO_DIAS = 3
+
+
+def escolher_titulo(nota: Nota, titulos) -> dict | None:
+    """Título do MV desta NFS-e entre os do mesmo fornecedor + número.
+
+    A PJ pode repetir o número (outra série/município): vale o título com o
+    mesmo bruto; sem bruto igual, o lançado a partir da emissão da nota
+    (tolerância de 3 dias). Título anterior à nota nunca é dela.
+    """
+    if not titulos:
+        return None
+    if isinstance(titulos, dict):
+        titulos = [titulos]
+    mesmo_valor = [
+        t for t in titulos
+        if t.get('vl_bruto_conta') is not None
+        and abs(dinheiro(t['vl_bruto_conta']) - nota.valor_servicos) <= TOLERANCIA
+    ]
+    if mesmo_valor:
+        return mesmo_valor[-1]
+    if nota.data_emissao is None:
+        return None
+    limite = date.fromordinal(nota.data_emissao.toordinal() - TOLERANCIA_LANCAMENTO_DIAS)
+    depois = [
+        t for t in titulos
+        if t.get('dt_lancamento') and date.fromisoformat(str(t['dt_lancamento'])[:10]) >= limite
+    ]
+    return depois[0] if len(depois) == 1 else None
+
+
 def _nota_json(nota: Nota, pagamentos: dict) -> dict:
-    pagamento = pagamentos.get((nota.prestador_cnpj, chave_documento(nota.numero_nfse)))
+    titulo = escolher_titulo(nota, pagamentos.get((nota.prestador_cnpj, chave_documento(nota.numero_nfse))))
+    pagamento = (
+        {k: titulo.get(k) for k in ('cd_con_pag', 'dt_pagamento', 'vl_pago', 'banco')} if titulo else None
+    )
     return {
         'chave': nota.chave,
         'prestador_cnpj': nota.prestador_cnpj,

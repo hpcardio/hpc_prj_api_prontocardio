@@ -118,11 +118,15 @@ RETURNING id
 """)
 SQL_EXCLUI_VINCULO = text('DELETE FROM api_prontocardio.biq_medico_pj WHERE id = :id RETURNING id')
 
-# Título do MV da NFS-e (fornecedor + documento) com a última baixa e a conta usada.
+# Títulos do MV por fornecedor + documento, com a última baixa e a conta usada.
+# A PJ pode repetir o número da nota (série/município); o serviço escolhe o título
+# pelo valor bruto e pela data de lançamento (escolher_titulo).
 SQL_PAGAMENTOS_MV = text("""
 SELECT REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', '') AS cnpj,
        c.nr_documento AS nr_documento,
        c.cd_con_pag AS cd_con_pag,
+       MAX(c.vl_bruto_conta) AS vl_bruto_conta,
+       MAX(c.dt_lancamento) AS dt_lancamento,
        MAX(p.dt_pagamento) AS dt_pagamento,
        SUM(p.vl_pago) AS vl_pago,
        MAX(cc.ds_con_cor) KEEP (DENSE_RANK LAST ORDER BY p.dt_pagamento NULLS FIRST) AS ds_con_cor,
@@ -211,20 +215,28 @@ def _vinculos(session: Session) -> list[dict]:
     return [dict(v) for v in session.execute(SQL_VINCULOS).mappings().all()]
 
 
-def _pagamentos(oracle: Session, cnpjs: list[str]) -> dict[tuple[str, str], dict]:
-    pagamentos: dict[tuple[str, str], dict] = {}
+def _iso(valor) -> str | None:
+    if isinstance(valor, datetime):
+        return valor.date().isoformat()
+    return valor.isoformat() if valor else None
+
+
+def _pagamentos(oracle: Session, cnpjs: list[str]) -> dict[tuple[str, str], list[dict]]:
+    """Todos os títulos de cada fornecedor + documento (pode haver mais de um)."""
+    pagamentos: dict[tuple[str, str], list[dict]] = {}
     unicos = sorted({c for c in cnpjs if c})
     for inicio in range(0, len(unicos), LOTE_IN_ORACLE):
         lote = unicos[inicio:inicio + LOTE_IN_ORACLE]
         for linha in read_payables_rows(oracle, SQL_PAGAMENTOS_MV, {'cnpjs': lote, 'meses': MESES_BUSCA_PAGAMENTO}):
-            dt = linha['dt_pagamento']
             banco = ' - '.join(p for p in (linha['nm_banco'], linha['ds_con_cor']) if p) or None
-            pagamentos[(linha['cnpj'], chave_documento(linha['nr_documento']))] = {
+            pagamentos.setdefault((linha['cnpj'], chave_documento(linha['nr_documento'])), []).append({
                 'cd_con_pag': int(linha['cd_con_pag']),
-                'dt_pagamento': dt.date().isoformat() if isinstance(dt, datetime) else (dt.isoformat() if dt else None),
+                'vl_bruto_conta': float(linha['vl_bruto_conta']) if linha.get('vl_bruto_conta') is not None else None,
+                'dt_lancamento': _iso(linha.get('dt_lancamento')),
+                'dt_pagamento': _iso(linha['dt_pagamento']),
                 'vl_pago': float(linha['vl_pago']) if linha['vl_pago'] is not None else None,
                 'banco': banco,
-            }
+            })
     return pagamentos
 
 
