@@ -360,3 +360,60 @@ def test_pdf_exige_ao_menos_um_recurso_registrado():
         match='processo não possui recursos registrados',
     ):
         gerar_pdf_recurso_glosa(card)
+
+
+def _cabecalho_pdf(monkeypatch, card, **kwargs):
+    tabelas = []
+    tabela_original = pdf_recurso_glosa.Table
+
+    def registrar_tabela(dados, *args, **kw):
+        tabelas.append(dados)
+        return tabela_original(dados, *args, **kw)
+
+    monkeypatch.setattr(pdf_recurso_glosa, 'Table', registrar_tabela)
+    gerar_pdf_recurso_glosa(card, **kwargs)
+    titulo = tabelas[0][0][0].getPlainText()
+    cabecalho = [
+        [celula.getPlainText() for celula in linha] for linha in tabelas[1]
+    ]
+    return titulo, cabecalho
+
+
+def test_titulo_usa_o_convenio_do_registro_e_nao_ipm_fixo(monkeypatch):
+    card = _card_recurso()
+    for item in card['pacientes'][0]['itens']:
+        item['nm_convenio'] = 'CAMED'
+
+    titulo, _ = _cabecalho_pdf(monkeypatch, card)
+
+    assert titulo.startswith('RECURSO DE GLOSA CAMED ')
+    assert 'IPM' not in titulo
+
+
+def test_cabecalho_usa_cnpj_e_contato_informados(monkeypatch):
+    _, cabecalho = _cabecalho_pdf(
+        monkeypatch,
+        _card_recurso(),
+        cnpj_prestador='05.613.278/0001-58',
+        contato='Fulana (85) 3466. 3011 | fulana@exemplo.com',
+    )
+
+    assert cabecalho[1][0] == '05.613.278/0001-58'
+    assert cabecalho[3][0] == 'Fulana (85) 3466. 3011 | fulana@exemplo.com'
+
+
+def test_contato_do_cabecalho_vem_do_usuario_logado():
+    class Usuario:
+        nome = 'Beatriz Alves'
+        email = 'beatriz@exemplo.com'
+
+    assert pdf_recurso_glosa.contato_recurso_usuario(Usuario()) == (
+        'Beatriz Alves (85) 3466. 3011 | beatriz@exemplo.com'
+    )
+    assert 'Maria' not in pdf_recurso_glosa.contato_recurso_usuario(None)
+
+
+def test_formata_cnpj_da_empresa():
+    assert pdf_recurso_glosa.formatar_cnpj('08711085000128') == (
+        '08.711.085/0001-28'
+    )

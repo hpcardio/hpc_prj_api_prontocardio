@@ -859,6 +859,9 @@ class PrazoRecursoConvenioInput(BaseModel):
     convenio: str
     dias_para_recurso: int = Field(ge=0, le=365)
     habilitado: bool = True
+    # Empresa cujo CNPJ vai no cabeçalho do PDF de recurso. Campo ausente no
+    # payload mantém o valor salvo; null volta ao CNPJ padrão do hospital.
+    empresa_emissora_id: int | None = None
 
 
 class PrazoRecursoConvenioPublic(BaseModel):
@@ -869,10 +872,18 @@ class PrazoRecursoConvenioPublic(BaseModel):
     dias_para_recurso: int | None = None
     configurado: bool = False
     habilitado: bool = True
+    empresa_emissora_id: int | None = None
+
+
+class EmpresaRecursoOpcao(BaseModel):
+    id: int
+    cnpj: str
+    razao_social: str
 
 
 class PrazoRecursoConvenioList(BaseModel):
     convenios: list[PrazoRecursoConvenioPublic]
+    empresas: list[EmpresaRecursoOpcao] = []
 
 
 class ConvenioPublic(BaseModel):

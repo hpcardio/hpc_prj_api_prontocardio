@@ -85,6 +85,8 @@ from app_prontocardio.services.importacao_glosas_ipm import (
     resolver_correspondencia_item_oracle,
 )
 from app_prontocardio.services.pdf_recurso_glosa import (
+    cnpj_recurso_convenio,
+    contato_recurso_usuario,
     gerar_pdf_recurso_glosa,
     preencher_processo_recurso_issec,
 )
@@ -10151,7 +10153,11 @@ def gerar_pdf_recurso_follow_up(  # noqa: PLR0913
         )
     try:
         preencher_processo_recurso_issec(session, cards_processo)
-        conteudo = gerar_pdf_recurso_glosa(cards_processo)
+        conteudo = gerar_pdf_recurso_glosa(
+            cards_processo,
+            cnpj_prestador=cnpj_recurso_convenio(session, cards_processo),
+            contato=contato_recurso_usuario(usuario_atual),
+        )
     except ValueError as exc:
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY,

@@ -14,6 +14,7 @@ from app_prontocardio.database import get_session_oracle, get_session_postgres
 from app_prontocardio.models import (
     ConciliacaoFaturamento,
     ConciliacaoFaturamentoRemessa,
+    EmpresaEmissora,
     ModelContaAtendimento,
     ModelConvenio,
     ModelHpcPaciente,
@@ -42,6 +43,9 @@ from app_prontocardio.schema import (
 )
 from app_prontocardio.security import valida_token_usuario_atual
 from app_prontocardio.services.pdf_recurso_glosa import (
+    cnpj_recurso_convenio,
+    contato_recurso_usuario,
+    formatar_cnpj,
     gerar_pdf_recurso_glosa,
     preencher_processo_recurso_issec,
 )
@@ -1024,6 +1028,7 @@ def _cards_recursos_triagem(
             chave_card,
             {
                 'cd_remessa': registro.cd_remessa,
+                'cd_convenio': registro.cd_convenio,
                 'convenio': registro.convenio,
                 'processo': {
                     'numero_processo': processo_original
@@ -1048,6 +1053,7 @@ def _cards_recursos_triagem(
         paciente['itens'].append(
             {
                 'nm_paciente': registro.nm_paciente,
+                'cd_convenio': registro.cd_convenio,
                 'nm_convenio': registro.convenio,
                 'conta': registro.conta,
                 'numero_lote': registro.numero_lote,
@@ -1150,7 +1156,11 @@ def gerar_pdf_recurso_triagem(  # noqa: PLR0913
     } if codigos_tiss else {}
     cards = _cards_recursos_triagem(registros, descricoes_tiss)
     preencher_processo_recurso_issec(session, cards)
-    conteudo = gerar_pdf_recurso_glosa(cards)
+    conteudo = gerar_pdf_recurso_glosa(
+        cards,
+        cnpj_prestador=cnpj_recurso_convenio(session, cards),
+        contato=contato_recurso_usuario(usuario_atual),
+    )
     identificador_arquivo = (
         f'paciente-{codigo_paciente}'
         if codigo_paciente is not None
@@ -1216,6 +1226,34 @@ def consultar_convenios(
     }
 
 
+def _empresas_recurso(session: Session, prazos) -> list[dict]:
+    """Empresas do CNPJ do PDF: ativas e as já escolhidas por convênios."""
+    escolhidas = {
+        prazo.empresa_emissora_id
+        for prazo in prazos
+        if prazo.empresa_emissora_id is not None
+    }
+    filtro = EmpresaEmissora.ativo.is_(True)
+    if escolhidas:
+        filtro = or_(filtro, EmpresaEmissora.id.in_(escolhidas))
+    return [
+        {
+            'id': empresa.id,
+            'cnpj': formatar_cnpj(empresa.cnpj),
+            'razao_social': (
+                empresa.razao_social
+                if empresa.ativo
+                else f'{empresa.razao_social} (inativa)'
+            ),
+        }
+        for empresa in session.scalars(
+            select(EmpresaEmissora)
+            .where(filtro)
+            .order_by(EmpresaEmissora.razao_social)
+        )
+    ]
+
+
 @router.get(
     '/prazos-recurso-convenio',
     status_code=HTTPStatus.OK,
@@ -1257,6 +1295,9 @@ def consultar_prazos_recurso_convenio(
             ),
             'configurado': prazo is not None,
             'habilitado': prazo.habilitado if prazo is not None else True,
+            'empresa_emissora_id': (
+                prazo.empresa_emissora_id if prazo is not None else None
+            ),
         })
 
     for prazo in sorted(
@@ -1269,9 +1310,13 @@ def consultar_prazos_recurso_convenio(
             'dias_para_recurso': prazo.dias_para_recurso,
             'configurado': True,
             'habilitado': prazo.habilitado,
+            'empresa_emissora_id': prazo.empresa_emissora_id,
         })
 
-    return {'convenios': rows}
+    return {
+        'convenios': rows,
+        'empresas': _empresas_recurso(session_postgres, prazos.values()),
+    }
 
 
 @router.get(
@@ -1412,6 +1457,27 @@ def salvar_prazos_recurso_convenio(
     session: SessionPostgres,
 ):
     codigos = {item.cd_convenio for item in payload}
+    empresas_informadas = {
+        item.empresa_emissora_id
+        for item in payload
+        if item.empresa_emissora_id is not None
+    }
+    if empresas_informadas:
+        existentes = set(
+            session.scalars(
+                select(EmpresaEmissora.id).where(
+                    EmpresaEmissora.id.in_(empresas_informadas)
+                )
+            )
+        )
+        if faltantes := empresas_informadas - existentes:
+            raise HTTPException(
+                status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+                detail=(
+                    'Empresa emissora não encontrada: '
+                    + ', '.join(str(i) for i in sorted(faltantes))
+                ),
+            )
     prazos = {
         prazo.cd_convenio: prazo
         for prazo in session.scalars(
@@ -1432,6 +1498,8 @@ def salvar_prazos_recurso_convenio(
             prazo.convenio = item.convenio
             prazo.dias_para_recurso = item.dias_para_recurso
             prazo.habilitado = item.habilitado
+            if 'empresa_emissora_id' in item.model_fields_set:
+                prazo.empresa_emissora_id = item.empresa_emissora_id
             prazo.data_atualizacao = data_atualizacao
 
     session.commit()
@@ -1454,9 +1522,11 @@ def salvar_prazos_recurso_convenio(
                 'dias_para_recurso': row.dias_para_recurso,
                 'configurado': True,
                 'habilitado': row.habilitado,
+                'empresa_emissora_id': row.empresa_emissora_id,
             }
             for row in rows
-        ]
+        ],
+        'empresas': _empresas_recurso(session, rows),
     }
 
 
