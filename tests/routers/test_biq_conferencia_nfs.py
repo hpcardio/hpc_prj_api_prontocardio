@@ -17,6 +17,7 @@ from app_prontocardio.services.conferencia_nfs_medicos import (
     janela_emissao,
     meses_citados,
     nome_bate,
+    parece_servico_medico,
     ratear_liquido,
 )
 
@@ -158,9 +159,11 @@ def test_nota_de_pj_com_dois_medicos_rateia_quando_a_soma_fecha():
 
 def test_sem_nota_e_notas_sem_medico():
     m = medico('ANA BEATRIZ TESTE', '99006', uti_1='1000')
-    solta = nota('77777777000177', '3', '250', '250', 'fornecimento de material OUT/26', prestador='OUTRO LTDA')
-    r = conciliar(OUT26, [m], [solta])
+    solta = nota('77777777000177', '3', '250', '250', 'PLANTÃO UTI OUT/26 sem nome', prestador='CLINICA X LTDA')
+    material = nota('88888888000188', '4', '900', '900', 'fornecimento de material de escritório OUT/26', prestador='PAPELARIA LTDA')
+    r = conciliar(OUT26, [m], [solta, material])
     assert r['medicos'][0]['status'] == 'sem_nf'
+    # Nota de fornecedor não médico não polui a lista.
     assert [n['numero_nfse'] for n in r['notas_sem_medico']] == ['3']
     assert r['totais']['por_status']['sem_nf'] == 1
 
@@ -374,3 +377,16 @@ def test_sem_valor_igual_aceita_unico_titulo_lancado_apos_a_emissao():
     lin = conciliar(OUT26, [m], [n], pagamentos={('55555555000155', '9'): [titulo]})['medicos'][0]
     assert lin['notas'][0]['pagamento']['cd_con_pag'] == 3
     assert lin['dt_pagamento'] is None
+
+
+@pytest.mark.parametrize(('disc', 'prestador', 'esperado'), [
+    ('SERVIÇOS MÉDICOS PRESTADOS - PLANTÃO UTI OUT/26', 'PJ LTDA', True),
+    ('Referente aos plantões médico em Outubro 2026.', 'W F SERVICOS MEDICOS LTDA', True),
+    ('Serviços médicos prestados Dr Carlos', 'EXCELLENCE SERVICOS MEDICOS', True),
+    ('SERVICO REFERENTE LOCACAO DE 2 LUMIFY SYSTEM', 'TECNOLIFE EQUIPAMENTOS MEDICOS LTDA', False),
+    ('ESTE PAGAMENTO REFERE-SE AO CONTRATO N0H7YV FIRMADO COM A EMPRESA', 'HAPVIDA ASSISTENCIA MEDICA S.A.', False),
+    ('Serviço manutenção preventiva e corretiva no grupo gerador', 'SOLUTER SERVICE ELETRICIDADE LTDA', False),
+    ('fornecimento de material de escritório', 'PAPELARIA LTDA', False),
+])
+def test_parece_servico_medico(disc, prestador, esperado):
+    assert parece_servico_medico(nota('1', '1', '1', '1', disc, prestador=prestador)) is esperado

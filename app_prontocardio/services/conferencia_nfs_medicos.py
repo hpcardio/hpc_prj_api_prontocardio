@@ -43,6 +43,10 @@ MESES = {
     5: ('MAI', 'MAIO'), 6: ('JUN', 'JUNHO'), 7: ('JUL', 'JULHO'), 8: ('AGO', 'AGOSTO'),
     9: ('SET', 'SETEMBRO'), 10: ('OUT', 'OUTUBRO'), 11: ('NOV', 'NOVEMBRO'), 12: ('DEZ', 'DEZEMBRO'),
 }
+# Notas sem médico listadas na tela: só as que parecem de serviço médico (o resto
+# da janela são NFS-e tomadas de outros fornecedores do hospital).
+RE_SERVICO_MEDICO = re.compile(r'\b(PLANTA\w*|PLANTO\w*|SERVICOS? MEDIC\w*|CRM|DRA?|MEDICO PLANTONISTA|INCENTIVO EMERGENCIA)\b')
+RE_NAO_MEDICO = re.compile(r'\b(LOCACAO|EQUIPAMENTOS?|MANUTENC\w*|GERADOR|CONTRATO N\w*|ASSISTENCIA MEDICA S A)\b')
 RE_CRM = re.compile(r'CRM\W{0,6}(?:CE\W{0,3})?(\d[\d.\s]{2,9}\d)')
 
 
@@ -81,6 +85,11 @@ def meses_citados(discriminacao: str) -> set[tuple[int, int]]:
     for mes, ano in re.findall(r'\b(0?[1-9]|1[0-2])\s(20\d{2})\b', texto):
         citados.add((int(ano), int(mes)))
     return citados
+
+
+def parece_servico_medico(nota: 'Nota') -> bool:
+    texto = normalizar(f'{nota.discriminacao} {nota.prestador}')
+    return bool(RE_SERVICO_MEDICO.search(texto)) and not RE_NAO_MEDICO.search(texto)
 
 
 def crms_citados(discriminacao: str) -> set[str]:
@@ -235,7 +244,7 @@ def conciliar(
         linhas.append(_linha(medico, lista, criterio, medicos_por_nota, medicos, pagamentos))
 
     usadas = set(medicos_por_nota)
-    sem_medico = [_nota_json(n, pagamentos) for n in notas if n.chave not in usadas]
+    sem_medico = [_nota_json(n, pagamentos) for n in notas if n.chave not in usadas and parece_servico_medico(n)]
     return {
         'competencia': competencia.strftime('%Y-%m'),
         'colunas': list(COLUNAS),
