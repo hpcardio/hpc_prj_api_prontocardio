@@ -25,6 +25,7 @@ TOLERANCIA = Decimal('0.01')
 MIN_PARTES_NOME = 2
 ANO_DOIS_DIGITOS = 2
 MAX_NOTAS_COMBINACAO = 8
+PROXIMIDADE_SEM_MES = Decimal('0.10')
 
 CRITERIO_VINCULO = 'vinculo'
 CRITERIO_CRM = 'crm'
@@ -241,7 +242,7 @@ def conciliar(
     linhas = []
     for i, medico in enumerate(medicos):
         lista, criterio = achados[i]
-        linhas.append(_linha(medico, lista, criterio, medicos_por_nota, medicos, pagamentos))
+        linhas.append(_linha(medico, lista, criterio, medicos_por_nota, medicos, pagamentos, competencia))
 
     usadas = set(medicos_por_nota)
     sem_medico = [_nota_json(n, pagamentos) for n in notas if n.chave not in usadas and parece_servico_medico(n)]
@@ -254,27 +255,44 @@ def conciliar(
     }
 
 
-def separar_notas_do_extrato(lista: list[Nota], total: Decimal) -> tuple[list[Nota], list[Nota]]:
-    """Se a soma das notas não fecha, usa o subconjunto que fecha no total do extrato.
+def _soma(notas) -> Decimal:
+    return sum((n.valor_servicos for n in notas), ZERO)
 
-    Ex.: a PJ emitiu a nota dos plantões e outra de incentivo; só a primeira é
-    do extrato. A outra volta em ``outras_notas`` para o financeiro ver.
+
+def separar_notas_do_extrato(lista: list[Nota], total: Decimal, competencia: date | None = None) -> tuple[list[Nota], list[Nota]]:
+    """Notas da PJ que são do extrato; as demais voltam em ``outras_notas`` (não somadas).
+
+    1. A soma de todas fecha no total: todas.
+    2. Um subconjunto fecha (ex.: plantões + uma nota de incentivo): o subconjunto.
+    3. Nada fecha: só as que citam a competência. Sem nenhuma que cite, todas
+       contam (divergência) apenas se a soma estiver perto do extrato
+       (``PROXIMIDADE_SEM_MES``); senão são de outro serviço da PJ (ex.: repasse
+       de produção emitido no mesmo mês) e o médico fica sem NF.
     """
-    if len(lista) <= 1 or abs(sum((n.valor_servicos for n in lista), ZERO) - total) <= TOLERANCIA:
+    if not lista or abs(_soma(lista) - total) <= TOLERANCIA:
         return lista, []
-    if len(lista) > MAX_NOTAS_COMBINACAO:
+    if 1 < len(lista) <= MAX_NOTAS_COMBINACAO:
+        for tamanho in range(len(lista) - 1, 0, -1):
+            for grupo in combinations(lista, tamanho):
+                if abs(_soma(grupo) - total) <= TOLERANCIA:
+                    chaves = {n.chave for n in grupo}
+                    return list(grupo), [n for n in lista if n.chave not in chaves]
+    if competencia is not None:
+        alvo = (competencia.year, competencia.month)
+        citam = [n for n in lista if alvo in meses_citados(n.discriminacao)]
+        if citam:
+            chaves = {n.chave for n in citam}
+            return citam, [n for n in lista if n.chave not in chaves]
+    if total > ZERO and abs(_soma(lista) - total) <= total * PROXIMIDADE_SEM_MES:
         return lista, []
-    for tamanho in range(len(lista) - 1, 0, -1):
-        for grupo in combinations(lista, tamanho):
-            if abs(sum((n.valor_servicos for n in grupo), ZERO) - total) <= TOLERANCIA:
-                chaves = {n.chave for n in grupo}
-                return list(grupo), [n for n in lista if n.chave not in chaves]
-    return lista, []
+    return [], lista
 
 
-def _linha(medico, lista, criterio, medicos_por_nota, medicos, pagamentos) -> dict:
+def _linha(medico, lista, criterio, medicos_por_nota, medicos, pagamentos, competencia=None) -> dict:
     total = medico.total
-    lista, outras = separar_notas_do_extrato(lista, total)
+    lista, outras = separar_notas_do_extrato(lista, total, competencia)
+    if not lista:
+        criterio = None
     compartilhadas = [n for n in lista if len(medicos_por_nota.get(n.chave, [])) > 1]
     bruto_nf = sum((n.valor_servicos for n in lista), ZERO)
     liquido_nf = sum((n.valor_liquido for n in lista), ZERO)

@@ -390,3 +390,36 @@ def test_sem_valor_igual_aceita_unico_titulo_lancado_apos_a_emissao():
 ])
 def test_parece_servico_medico(disc, prestador, esperado):
     assert parece_servico_medico(nota('1', '1', '1', '1', disc, prestador=prestador)) is esperado
+
+
+def test_notas_sem_mes_que_nao_fecham_nao_viram_nf_do_extrato():
+    # PJ emitiu em novembro notas de outro serviço (repasse) sem citar mês: o médico fica sem NF.
+    m = medico('PAULO TESTE PONTE', '99010', uti_3='15228', emergencia='14377.92')
+    disc = 'Serviços MÉDICOS prestados no Hospital. DR PAULO TESTE PONTE CRM: 99.010'
+    notas = [
+        nota('60000000000100', '46', '113134.83', '102783.01', disc, emissao=date(2026, 11, 12)),
+        nota('60000000000100', '47', '1500', '1362.75', disc, emissao=date(2026, 11, 12)),
+        nota('60000000000100', '48', '30557.20', '27761.23', disc, emissao=date(2026, 11, 16)),
+    ]
+    r = conciliar(OUT26, [m], notas)
+    lin = r['medicos'][0]
+    assert (lin['status'], lin['nf'], lin['valor_liquido'], lin['criterio']) == ('sem_nf', None, None, None)
+    assert [n['numero_nfse'] for n in lin['outras_notas']] == ['46', '47', '48']
+    assert r['totais']['valor_liquido'] == 0.0
+    assert r['notas_sem_medico'] == []
+
+
+def test_nota_sem_mes_proxima_do_extrato_continua_divergente():
+    m = medico('ANA BEATRIZ TESTE', '99006', uti_1='1000')
+    n = nota('55555555000155', '9', '1050', '1029', 'CRM 99006 plantão', emissao=date(2026, 11, 5))
+    lin = conciliar(OUT26, [m], [n])['medicos'][0]
+    assert (lin['status'], lin['nf'], lin['diferenca']) == ('divergente', '9', 50.0)
+
+
+def test_nota_que_cita_a_competencia_conta_mesmo_sem_fechar():
+    m = medico('ANA BEATRIZ TESTE', '99006', uti_1='1000')
+    cita = nota('55555555000155', '9', '1500', '1470', 'CRM 99006 plantão OUT/26', emissao=date(2026, 11, 5))
+    sem_mes = nota('55555555000155', '10', '9000', '8800', 'CRM 99006 serviços', emissao=date(2026, 11, 5))
+    lin = conciliar(OUT26, [m], [cita, sem_mes])['medicos'][0]
+    assert (lin['status'], lin['nf']) == ('divergente', '9')
+    assert [n['numero_nfse'] for n in lin['outras_notas']] == ['10']
