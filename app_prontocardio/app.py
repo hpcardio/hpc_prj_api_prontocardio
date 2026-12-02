@@ -205,3 +205,12 @@ app.include_router(farmacia.router)
 app.include_router(whatsapp.router)
 app.include_router(institucional.router)
 app.mount('/evolucao-sadt', evolucao_sadt_app)
+
+from app_prontocardio.routers import biq_hemodinamica_painel
+app.include_router(biq_hemodinamica_painel.router)
+
+from app_prontocardio.routers import biq_producao_painel
+app.include_router(biq_producao_painel.router)
+
+from app_prontocardio.routers import biq_fluxo_pa_analise
+app.include_router(biq_fluxo_pa_analise.router)

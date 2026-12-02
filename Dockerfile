@@ -29,6 +29,7 @@ RUN pip install \
         "pillow==12.3.0" "reportlab==4.5.1" "pypdf==6.1.1"
 
 COPY . .
+RUN python -I -S -B scripts/check_prontogestao_routes.py --root /app
 
 EXPOSE 8000
 CMD ["sh", "-c", "exec poetry run uvicorn --host 0.0.0.0 --port ${PORT:-8000} app_prontocardio.app:app"]
