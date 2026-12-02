@@ -1,0 +1,23 @@
+name: Check ProntoGestao routes
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  route-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test static guard (standard library only)
+        run: python -I -S -B -m unittest discover -s tests -p test_prontogestao_routes.py -v
+      - name: Check checked-out application source
+        run: python -I -S -B scripts/check_prontogestao_routes.py --root .
