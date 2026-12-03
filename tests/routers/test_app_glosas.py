@@ -18,12 +18,14 @@ from app_prontocardio.models import (
     TipoAtendimento,
 )
 from app_prontocardio.routers.app_glosas import (
+    REGISTRO_GLOSA_PAYLOAD_EXCLUDE,
     _aplicar_filtros_conta_atendimento,
     _executar_conta_atendimento_sem_duplicidade,
     _expandir_honorarios_medicos,
     _filtrar_linhas_por_guia,
     _resolver_filtro_guia,
     _resolver_filtro_processo,
+    _tratativa_identica_existente,
     consultar_convenios,
     consultar_glosas_registradas,
     deletar_glosa,
@@ -1660,3 +1662,113 @@ def test_pdf_da_triagem_usa_cnpj_configurado_para_o_convenio(
     )
 
     assert cabecalho['cnpj_prestador'] == '05.613.278/0001-58'
+
+
+def _tratativas_ativas_do_item(session, cd_lancamento):
+    return session.scalars(
+        select(RegistroGlosa).where(
+            RegistroGlosa.cd_lancamento == cd_lancamento,
+            RegistroGlosa.sn_ativo == 'true',
+        )
+    ).all()
+
+
+@pytest.mark.parametrize('sn_glosado', ['true', 'not'])
+def test_reenvio_identico_nao_duplica_tratativa_do_item(
+    session, usuario_teste, sn_glosado
+):
+    dados = registro_glosa_payload(
+        cd_lancamento=42,
+        sn_glosado=sn_glosado,
+        qtd_recursado='1',
+        valor_recursado='0.94',
+    )
+    primeiro = registrar_glosa(
+        RegistroGlosaCreate(**dados), usuario_teste, session
+    )
+    segundo = registrar_glosa(
+        RegistroGlosaCreate(**dados), usuario_teste, session
+    )
+
+    assert segundo.id == primeiro.id
+    assert len(_tratativas_ativas_do_item(session, 42)) == 1
+
+
+def test_reenvio_nao_cria_terceira_copia_quando_ja_ha_duplicata(
+    session, usuario_teste
+):
+    # Cenário de produção: duas cópias gravadas por envios simultâneos;
+    # antes, um novo envio idêntico ignorava as duas e gravava a terceira.
+    dados = registro_glosa_payload(
+        cd_lancamento=70,
+        sn_glosado='not',
+        qtd_registro='4',
+        qtd_recursado='1',
+        valor_recursado='0.23',
+    )
+    copias = []
+    for _ in range(2):
+        copia = RegistroGlosa(
+            **RegistroGlosaCreate(**dados).model_dump(
+                exclude=REGISTRO_GLOSA_PAYLOAD_EXCLUDE
+            ),
+            sn_ativo='true',
+        )
+        copia.data_criacao = datetime.now()
+        session.add(copia)
+        session.flush()
+        copias.append(copia)
+    session.commit()
+
+    resultado = registrar_glosa(
+        RegistroGlosaCreate(**dados), usuario_teste, session
+    )
+
+    assert resultado.id == copias[-1].id
+    assert len(_tratativas_ativas_do_item(session, 70)) == 2  # noqa: PLR2004
+
+
+def test_recurso_e_acato_parciais_do_mesmo_item_continuam_permitidos(
+    session, usuario_teste
+):
+    base = {
+        'cd_lancamento': 94,
+        'qtd_registro': '2',
+        'qtd_recursado': '1',
+        'valor_recursado': '0.47',
+    }
+    recurso = registrar_glosa(
+        RegistroGlosaCreate(
+            **registro_glosa_payload(**base, sn_glosado='true')
+        ),
+        usuario_teste,
+        session,
+    )
+    acato = registrar_glosa(
+        RegistroGlosaCreate(
+            **registro_glosa_payload(**base, sn_glosado='not')
+        ),
+        usuario_teste,
+        session,
+    )
+
+    assert recurso.id != acato.id
+    assert len(_tratativas_ativas_do_item(session, 94)) == 2  # noqa: PLR2004
+
+
+def test_item_legado_sem_lancamento_mantem_comportamento(session):
+    dados = registro_glosa_payload(valor_recursado='1.00')
+    registro = RegistroGlosa(
+        **RegistroGlosaCreate(**dados).model_dump(
+            exclude=REGISTRO_GLOSA_PAYLOAD_EXCLUDE
+        ),
+        sn_ativo='true',
+    )
+
+    assert registro.cd_lancamento is None
+    assert (
+        _tratativa_identica_existente(
+            session, registro, RegistroGlosaCreate(**dados)
+        )
+        is None
+    )
