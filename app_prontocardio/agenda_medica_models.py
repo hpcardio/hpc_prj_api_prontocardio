@@ -280,18 +280,45 @@ class AgendaMedicaRastreioPrescricao:
     cd_atendimento: Mapped[int] = mapped_column(Integer, index=True)
     cd_paciente: Mapped[int] = mapped_column(Integer, index=True)
     cd_tip_presc: Mapped[int] = mapped_column(Integer)
-    cd_item_agendamento: Mapped[int] = mapped_column(Integer, index=True)
+    cd_item_agendamento: Mapped[int | None] = mapped_column(Integer, index=True)
     data_atendimento: Mapped[datetime] = mapped_column(DateTime)
     data_prescricao: Mapped[datetime] = mapped_column(DateTime)
     elegivel_em: Mapped[date] = mapped_column(Date, index=True)
     status: Mapped[str] = mapped_column(String(30), index=True)
+    data_encerramento_prescricao: Mapped[datetime | None] = mapped_column(
+        DateTime, default=None
+    )
+    tipo_excecao: Mapped[str | None] = mapped_column(
+        String(50), index=True, default=None
+    )
     codigo_tuss: Mapped[str | None] = mapped_column(String(30), default=None)
     cd_prestador: Mapped[int | None] = mapped_column(Integer, default=None)
+    cd_convenio: Mapped[int | None] = mapped_column(Integer, default=None)
+    cd_con_pla: Mapped[int | None] = mapped_column(Integer, default=None)
     cd_it_agenda_central: Mapped[int | None] = mapped_column(Integer, default=None)
     protocolo_mv: Mapped[int | None] = mapped_column(Integer, default=None)
+    grupo_automatico: Mapped[str | None] = mapped_column(String(80), default=None)
+    tentativas_automaticas: Mapped[int] = mapped_column(Integer, default=0)
+    ultima_tentativa_em: Mapped[datetime | None] = mapped_column(DateTime, default=None)
+    erro_ultima_tentativa: Mapped[str | None] = mapped_column(Text, default=None)
+    notificacao_status: Mapped[str | None] = mapped_column(String(30), default=None)
+    notificacao_mensagem: Mapped[str | None] = mapped_column(Text, default=None)
+    conciliacao_status: Mapped[str | None] = mapped_column(
+        String(40), index=True, default=None
+    )
+    conciliacao_detalhe: Mapped[str | None] = mapped_column(Text, default=None)
+    conciliado_em: Mapped[datetime | None] = mapped_column(DateTime, default=None)
+    horario_agendado_original: Mapped[datetime | None] = mapped_column(
+        DateTime, default=None
+    )
+    cd_agenda_central_original: Mapped[int | None] = mapped_column(
+        Integer, default=None
+    )
     motivo_descarte: Mapped[str | None] = mapped_column(Text, default=None)
     atualizado_por_id: Mapped[int | None] = mapped_column(Integer, default=None)
-    atualizado_por_nome: Mapped[str | None] = mapped_column(String(200), default=None)
+    atualizado_por_nome: Mapped[str | None] = mapped_column(
+        String(200), default=None
+    )
     criado_em: Mapped[datetime] = mapped_column(
         DateTime, init=False, server_default=func.now()
     )
