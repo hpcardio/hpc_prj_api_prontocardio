@@ -10,9 +10,10 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 GUARD = HERE.parent / 'scripts' / 'check_prontogestao_routes.py'
-MODULES = ('biq_hemodinamica_painel', 'biq_producao_painel', 'biq_fluxo_pa_analise')
+MODULES = ('biq_hemodinamica_painel', 'biq_producao_painel', 'biq_fluxo_pa_analise',
+           'biq_remessas_sus')
 PREFIX = '/biq/indicadores-hospitalares'
-LEAVES = ('/hemodinamica-painel', '/producao-painel', '/fluxo-pa-analise')
+LEAVES = ('/hemodinamica-painel', '/producao-painel', '/fluxo-pa-analise', '/remessas-sus')
 
 
 class RouteContractTests(unittest.TestCase):
@@ -134,6 +135,18 @@ class RouteContractTests(unittest.TestCase):
         self.rejected()
         self.app.write_bytes(b'\xff\xfe\xff')
         self.rejected()
+
+    def test_remessas_exact_get_and_helper_exports_required(self):
+        path = self.root / 'app_prontocardio' / 'routers' / 'biq_remessas_sus.py'
+        source = path.read_text(encoding='utf-8')
+        for mutation in (source.replace(PREFIX, '/wrong'),
+                         source.replace('@router.get(', '@router.post('),
+                         source.replace("'/remessas-sus'", "'/remessas-sus-extra'"),
+                         source.replace('import consultar_remessas, validar_filtros',
+                                        'import missing_export, validar_filtros')):
+            with self.subTest(mutation=mutation[:40]):
+                path.write_text(mutation, encoding='utf-8')
+                self.rejected()
 
     def test_fixture_is_parseable_python(self):
         for path in self.root.rglob('*.py'):
