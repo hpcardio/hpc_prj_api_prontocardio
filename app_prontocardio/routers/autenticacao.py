@@ -162,7 +162,7 @@ def autenticar_usuario_painel_medicos(
     if (
         not usuario_banco
         or not usuario_banco.ativo
-        or usuario_banco.perfil not in {'leitura', 'ti'}
+        or usuario_banco.perfil not in {'leitura', 'qualidade', 'ti'}
         or not valida_senha_cru_x_senha_hash_db(
             form_data.password, usuario_banco.senha
         )

@@ -8,12 +8,16 @@ import unicodedata
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app_prontocardio.database import oracle_engine, oracle_readonly_engine
+from app_prontocardio.database import oracle_engine, oracle_readonly_engine, postgres_engine
+from app_prontocardio.models import Usuario
 from app_prontocardio.panel_cache import SingleFlightTTLCache
+from app_prontocardio.security import valida_acesso_painel_leitos_medicos
+from app_prontocardio.settings import Settings
 
 
 def fetch_all(sql: str, binds: dict | None = None) -> list[dict]:
@@ -60,6 +64,78 @@ _clinical_query_cache = SingleFlightTTLCache[tuple, list[dict]](
     wait_seconds=5,
 )
 PACS_BASE_URL = "https://2361prd-pacs-portal.cloudmv.com.br:433/backend"
+settings = Settings()
+_quality_table_ready = False
+_quality_table_lock = threading.Lock()
+QUALITY_QUESTIONS = (
+    "Identificação segura",
+    "Comunicação segura",
+    "Medicação segura",
+    "Cirurgia e procedimentos seguros",
+    "Prevenção de lesão por pressão",
+    "Prevenção de quedas",
+    "Dispositivos invasivos",
+)
+QUALITY_ANSWERS = {"Sim", "Não", "Não se aplica"}
+
+
+class QualityAssessmentPayload(BaseModel):
+    admission_id: int
+    patient_name: str
+    unit_name: str
+    bed_code: str
+    answers: list[str]
+    findings: list[dict] | None = None
+    observations: str | None = None
+    created_by: str | None = None
+
+
+def valida_acesso_qualidade_externo(
+    usuario: Usuario = Depends(valida_acesso_painel_leitos_medicos),
+) -> Usuario:
+    """Exige sessão externa autenticada e perfil autorizado à Qualidade."""
+    if usuario.perfil not in {"qualidade", "ti"}:
+        raise HTTPException(
+            status_code=403,
+            detail="Acesso restrito ao perfil da Qualidade.",
+        )
+    return usuario
+
+
+def _ensure_quality_table() -> None:
+    global _quality_table_ready
+    if _quality_table_ready:
+        return
+    if postgres_engine is None:
+        raise HTTPException(status_code=503, detail="Banco de avaliações indisponível.")
+    with _quality_table_lock:
+        if _quality_table_ready:
+            return
+        schema = settings.POSTGRES_SCHEMA.replace('"', '')
+        with postgres_engine.begin() as connection:
+            connection.execute(text(f'''CREATE TABLE IF NOT EXISTS "{schema}".qualidade_avaliacoes (
+                id BIGSERIAL PRIMARY KEY,
+                admission_id BIGINT NOT NULL,
+                patient_name VARCHAR(255) NOT NULL,
+                unit_name VARCHAR(120) NOT NULL,
+                bed_code VARCHAR(50) NOT NULL,
+                answers JSONB NOT NULL,
+                findings JSONB NOT NULL DEFAULT '[]'::jsonb,
+                observations TEXT,
+                created_by VARCHAR(255),
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )'''))
+            connection.execute(text(f'''ALTER TABLE "{schema}".qualidade_avaliacoes
+                ADD COLUMN IF NOT EXISTS findings JSONB NOT NULL DEFAULT '[]'::jsonb'''))
+            connection.execute(text(f'''CREATE INDEX IF NOT EXISTS ix_qualidade_avaliacoes_admission
+                ON "{schema}".qualidade_avaliacoes (admission_id, created_at DESC)'''))
+            connection.execute(text(f'''CREATE INDEX IF NOT EXISTS ix_qualidade_avaliacoes_created_at
+                ON "{schema}".qualidade_avaliacoes (created_at DESC)'''))
+        _quality_table_ready = True
+
+
+def _quality_table() -> str:
+    return f'"{settings.POSTGRES_SCHEMA.replace(chr(34), "")}".qualidade_avaliacoes'
 
 
 class PacsError(RuntimeError):
@@ -1547,3 +1623,168 @@ def visualizador_pacs(admission_id: int, exam_id: int):
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Falha ao preparar o visualizador do PACS.") from exc
+
+
+@router.post("/qualidade/avaliacoes", status_code=201)
+def criar_avaliacao_qualidade(
+    payload: QualityAssessmentPayload,
+    usuario: Usuario = Depends(valida_acesso_qualidade_externo),
+):
+    _ensure_quality_table()
+    answers = [str(answer).strip() for answer in payload.answers]
+    if len(answers) != len(QUALITY_QUESTIONS) or any(answer not in QUALITY_ANSWERS for answer in answers):
+        raise HTTPException(status_code=422, detail="Responda os sete itens com Sim, Não ou Não se aplica.")
+    if not payload.patient_name.strip() or not payload.unit_name.strip() or not payload.bed_code.strip():
+        raise HTTPException(status_code=422, detail="Paciente, unidade e leito são obrigatórios.")
+    findings = payload.findings or []
+    if len(findings) > len(QUALITY_QUESTIONS):
+        raise HTTPException(status_code=422, detail="Quantidade inválida de evidências.")
+    for finding in findings:
+        index = finding.get("index")
+        note = str(finding.get("note") or "")
+        attachment = finding.get("attachment")
+        if not isinstance(index, int) or not 0 <= index < len(QUALITY_QUESTIONS) or answers[index] != "Não":
+            raise HTTPException(status_code=422, detail="Evidência vinculada a um item inválido.")
+        if len(note) > 2000:
+            raise HTTPException(status_code=422, detail="A observação do item deve ter no máximo 2.000 caracteres.")
+        if attachment:
+            data = str(attachment.get("data") or "")
+            if not data.startswith("data:image/jpeg;base64,") or len(data) > 1_500_000:
+                raise HTTPException(status_code=422, detail="A imagem anexada é inválida ou muito grande.")
+    with Session(postgres_engine) as session:
+        row = session.execute(
+            text(f'''INSERT INTO {_quality_table()} (
+                admission_id, patient_name, unit_name, bed_code, answers,
+                findings, observations, created_by
+            ) VALUES (
+                :admission_id, :patient_name, :unit_name, :bed_code,
+                CAST(:answers AS JSONB), CAST(:findings AS JSONB), :observations, :created_by
+            ) RETURNING id, created_at'''),
+            {
+                "admission_id": payload.admission_id,
+                "patient_name": payload.patient_name.strip()[:255],
+                "unit_name": payload.unit_name.strip()[:120],
+                "bed_code": payload.bed_code.strip()[:50],
+                "answers": json.dumps(answers, ensure_ascii=False),
+                "findings": json.dumps(findings, ensure_ascii=False),
+                "observations": (payload.observations or "").strip()[:4000] or None,
+                "created_by": (payload.created_by or "Perfil Qualidade").strip()[:255],
+            },
+        ).mappings().one()
+        session.commit()
+    return {"id": row["id"], "createdAt": row["created_at"].isoformat(), "answers": answers, "findings": findings}
+
+
+@router.get("/qualidade/paciente/{admission_id}")
+def historico_qualidade_paciente(
+    admission_id: int,
+    usuario: Usuario = Depends(valida_acesso_qualidade_externo),
+):
+    _ensure_quality_table()
+    with Session(postgres_engine) as session:
+        rows = session.execute(
+            text(f'''SELECT id, admission_id, patient_name, unit_name, bed_code,
+                answers, findings, observations, created_by, created_at
+                FROM {_quality_table()}
+                WHERE admission_id = :admission_id
+                ORDER BY created_at DESC LIMIT 30'''),
+            {"admission_id": admission_id},
+        ).mappings().all()
+    return {"assessments": [
+        {"id": row["id"], "admissionId": row["admission_id"], "patientName": row["patient_name"],
+         "unitName": row["unit_name"], "bedCode": row["bed_code"], "answers": row["answers"],
+         "findings": row["findings"] or [],
+         "observations": row["observations"], "createdBy": row["created_by"],
+         "createdAt": row["created_at"].isoformat()}
+        for row in rows
+    ]}
+
+
+@router.get("/qualidade/avaliacoes")
+def listar_avaliacoes_qualidade(
+    days: int = 365,
+    limit: int = 500,
+    query: str = "",
+    usuario: Usuario = Depends(valida_acesso_qualidade_externo),
+):
+    """Lista o acervo de pesquisas, inclusive de pacientes que já deixaram o censo atual."""
+    _ensure_quality_table()
+    days = min(max(days, 1), 3650)
+    limit = min(max(limit, 1), 1000)
+    query = query.strip()[:120]
+    with Session(postgres_engine) as session:
+        rows = session.execute(
+            text(f'''SELECT id, admission_id, patient_name, unit_name, bed_code,
+                answers, findings, observations, created_by, created_at
+                FROM {_quality_table()}
+                WHERE created_at >= CURRENT_TIMESTAMP - (:days * INTERVAL '1 day')
+                  AND (:query = '' OR patient_name ILIKE :pattern
+                       OR unit_name ILIKE :pattern OR bed_code ILIKE :pattern
+                       OR CAST(admission_id AS TEXT) ILIKE :pattern)
+                ORDER BY created_at DESC LIMIT :limit'''),
+            {"days": days, "limit": limit, "query": query, "pattern": f"%{query}%"},
+        ).mappings().all()
+    return {"assessments": [
+        {"id": row["id"], "admissionId": row["admission_id"], "patientName": row["patient_name"],
+         "unitName": row["unit_name"], "bedCode": row["bed_code"], "answers": row["answers"],
+         "findings": row["findings"] or [],
+         "observations": row["observations"], "createdBy": row["created_by"],
+         "createdAt": row["created_at"].isoformat()}
+        for row in rows
+    ]}
+
+
+@router.get("/qualidade/resumo")
+def resumo_qualidade(
+    days: int = 30,
+    usuario: Usuario = Depends(valida_acesso_qualidade_externo),
+):
+    _ensure_quality_table()
+    days = min(max(days, 1), 365)
+    with Session(postgres_engine) as session:
+        rows = session.execute(
+            text(f'''SELECT id, admission_id, patient_name, unit_name, bed_code,
+                answers, created_by, created_at FROM {_quality_table()}
+                WHERE created_at >= CURRENT_TIMESTAMP - (:days * INTERVAL '1 day')
+                ORDER BY created_at DESC'''),
+            {"days": days},
+        ).mappings().all()
+    yes = no = 0
+    by_question = [{"question": title, "yes": 0, "no": 0, "notApplicable": 0} for title in QUALITY_QUESTIONS]
+    by_unit: dict[str, dict] = {}
+    for row in rows:
+        unit = by_unit.setdefault(row["unit_name"], {"unit": row["unit_name"], "assessments": 0, "yes": 0, "no": 0})
+        unit["assessments"] += 1
+        for index, answer in enumerate((row["answers"] or [])[:len(by_question)]):
+            if answer == "Sim":
+                yes += 1; unit["yes"] += 1; by_question[index]["yes"] += 1
+            elif answer == "Não":
+                no += 1; unit["no"] += 1; by_question[index]["no"] += 1
+            else:
+                by_question[index]["notApplicable"] += 1
+    for item in by_question:
+        denominator = item["yes"] + item["no"]
+        item["compliance"] = round(item["yes"] * 100 / denominator) if denominator else None
+    units_summary = []
+    for item in by_unit.values():
+        denominator = item["yes"] + item["no"]
+        item["compliance"] = round(item["yes"] * 100 / denominator) if denominator else None
+        units_summary.append(item)
+    denominator = yes + no
+    return {
+        "periodDays": days, "assessments": len(rows),
+        "evaluatedPatients": len({row["admission_id"] for row in rows}),
+        "compliance": round(yes * 100 / denominator) if denominator else None,
+        "nonConformities": no, "questions": by_question,
+        "units": sorted(units_summary, key=lambda item: (-item["assessments"], item["unit"])),
+        "todayAdmissionIds": sorted({
+            row["admission_id"] for row in rows
+            if row["created_at"].date() == datetime.now(row["created_at"].tzinfo).date()
+        }),
+        "recent": [
+            {"id": row["id"], "admissionId": row["admission_id"], "patientName": row["patient_name"],
+             "unitName": row["unit_name"], "bedCode": row["bed_code"], "createdBy": row["created_by"],
+             "createdAt": row["created_at"].isoformat()}
+            for row in rows[:20]
+        ],
+    }

@@ -65,6 +65,7 @@ def criar_token_painel_medicos(usuario: Usuario) -> str:
         'aud': 'painel_leitos_medicos',
         'iat': datetime.now(timezone.utc),
         'sv': _versao_credencial(usuario),
+        'role': usuario.perfil,
     })
 
 
@@ -168,7 +169,7 @@ def valida_acesso_painel_leitos_medicos(
         )
     ):
         raise excessao_autenticacao
-    if usuario.perfil not in {'leitura', 'ti'}:
+    if usuario.perfil not in {'leitura', 'qualidade', 'ti'}:
         raise HTTPException(
             status_code=HTTPStatus.FORBIDDEN,
             detail=(
