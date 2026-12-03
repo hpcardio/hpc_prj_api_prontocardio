@@ -1,0 +1,40 @@
+# nginx do servdev2 (apihpc.hospitalprontocardio.com.br e rede.hospitalprontocardio.com.br)
+# executado a partir de um release imutável deste repositório.
+#
+# Reproduz o serviço `nginx` do projeto Compose `api-rede` (mesmo nome de
+# projeto, serviço, container, imagem, portas, rede e variáveis), trocando só a
+# origem do template: em vez do checkout /home/admpronto/hpc_projetos/api-rede
+# (com alterações fora do Git), o template vem do release canônico
+# ${NGINX_RELEASE_DIR}/deploy/nginx/servdev2/default.conf.template.
+#
+# Certificados, webroot do certbot, estáticos do Django e o env_file continuam
+# nos diretórios externos atuais (dados e configuração, fora do Git).
+# Procedimento de deploy e rollback: deploy/nginx/servdev2/README.md.
+name: api-rede
+
+services:
+  nginx:
+    image: nginx:stable-alpine3.19-slim
+    container_name: nginx
+    restart: always
+    env_file:
+      - ${API_REDE_DIR:-/home/admpronto/hpc_projetos/api-rede}/server/.env
+    environment:
+      - APP_HOST_PORT=db:80
+      - STATIC_FOLDER=/etc/nginx/django
+      - STATIC_URL=/static
+    volumes:
+      - ${NGINX_RELEASE_DIR:?defina NGINX_RELEASE_DIR com o release do SHA aprovado}/deploy/nginx/servdev2/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ${API_REDE_DIR:-/home/admpronto/hpc_projetos/api-rede}/server/certbot/www:/var/www/certbot
+      - ${API_REDE_DIR:-/home/admpronto/hpc_projetos/api-rede}/server/letsencrypt:/etc/letsencrypt:ro
+      - ${API_REDE_DIR:-/home/admpronto/hpc_projetos/api-rede}/.static:/etc/nginx/django:ro
+    ports:
+      - "80:80"
+      - "443:443"
+    networks:
+      - default
+
+networks:
+  default:
+    name: api-rede_default
+    external: true
