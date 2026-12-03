@@ -1,0 +1,369 @@
+limit_req_zone $binary_remote_addr zone=supplier_api_portals:10m rate=5r/s;
+upstream api_prontocardio_payables {
+    server api-prontocardio-payables-approved:8000 fail_timeout=2;
+}
+
+upstream api_prontocardio_conferencia_nfs {
+    server api-prontocardio-conferencia-nfs:8000 fail_timeout=2;
+}
+
+upstream app {
+    server $APP_HOST_PORT fail_timeout=2;
+}
+
+server {
+    listen 80;
+    client_max_body_size 500M;
+
+    # rota do certbot (pode manter, mesmo usando DNS-01)
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    # redireciona tudo para https
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    server_name rede.hospitalprontocardio.com.br;
+
+    # Let's Encrypt
+    ssl_certificate /etc/letsencrypt/live/rede.hospitalprontocardio.com.br/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/rede.hospitalprontocardio.com.br/privkey.pem;
+
+    keepalive_timeout 3600;
+
+    location /static {
+        autoindex on;
+        alias /etc/nginx/django;
+    }
+
+    # bloqueia admin externo
+    location /admin {
+        return 404;
+    }
+
+    location / {
+        proxy_read_timeout 120s;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Host $http_host;
+        proxy_redirect off;
+        proxy_pass http://app;
+    }
+}
+
+server {
+    listen 443 ssl;
+    server_name apihpc.hospitalprontocardio.com.br;
+    # BEGIN EVOLUCAO_SADT_DEDICATED
+    location ^~ /evolucao-sadt/ {
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $evolucao_sadt_backend evolucao-sadt-stable;
+        proxy_pass http://$evolucao_sadt_backend:8000;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 120s;
+    }
+    # END EVOLUCAO_SADT_DEDICATED
+    # BEGIN PRONTOGESTAO_INDICADORES_PINNED
+    location = /biq/indicadores-hospitalares/hemodinamica-painel {
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $prontogestao_indicadores_backend prontogestao-indicadores-20261202;
+        proxy_pass http://$prontogestao_indicadores_backend:8000;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
+    }
+    location = /biq/indicadores-hospitalares/producao-painel {
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $prontogestao_indicadores_backend prontogestao-indicadores-20261202;
+        proxy_pass http://$prontogestao_indicadores_backend:8000;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
+    }
+    location = /biq/indicadores-hospitalares/fluxo-pa-analise {
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $prontogestao_indicadores_backend prontogestao-indicadores-20261202;
+        proxy_pass http://$prontogestao_indicadores_backend:8000;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
+    }
+    # END PRONTOGESTAO_INDICADORES_PINNED
+
+    location = /repasse-medico/preview {
+        resolver 127.0.0.11 valid=5s ipv6=off;
+        set $scala_preview_backend api-prontocardio-angio-recovery-v2-20261201;
+        proxy_pass http://$scala_preview_backend:8000;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 65s;
+        add_header X-Scala-Preview-Release recovery-v2-20261201 always;
+    }
+
+    location = /angio-tc/lancamentos {
+        resolver 127.0.0.11 valid=5s ipv6=off;
+        set $scala_angio_backend api-prontocardio-angio-recovery-v2-20261201;
+        proxy_pass http://$scala_angio_backend:8000;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 65s;
+        add_header X-Scala-Angio-Release recovery-20261201 always;
+    }
+
+
+    location = /repasse-medico/scala/financeiro {
+        resolver 127.0.0.11 valid=5s ipv6=off;
+        set $scala_finance_backend api-prontocardio-scala-financeiro-20261201;
+        proxy_pass http://$scala_finance_backend:8000;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 65s;
+        client_max_body_size 32k;
+    }
+
+
+    location = /reconciliacao-rede/pacientes/confirmar-vinculo {
+        resolver 127.0.0.11 valid=5s ipv6=off;
+        set $rede_vinculo_backend prontorede-vinculo-paciente;
+        proxy_pass http://$rede_vinculo_backend:8000;
+        client_max_body_size 4k;
+    }
+
+
+    location = /api/faturamento/contas-conferidas {
+        proxy_read_timeout 120s;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $rede_contas_backend prontorede-contas-conferidas;
+        proxy_pass http://$rede_contas_backend:8000;
+    }
+
+
+    location = /reconciliacao-rede/atendimentos {
+        proxy_read_timeout 120s;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $rede_query_backend prontorede-abertura-atend-20261203170011;
+        proxy_pass http://$rede_query_backend:8000;
+    }
+
+    location = /reconciliacao-rede/convenios {
+        proxy_read_timeout 120s;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $rede_query_backend prontorede-abertura-conv-20261203170011;
+        proxy_pass http://$rede_query_backend:8000;
+    }
+
+    location ~ ^/reconciliacao-rede/atendimentos/[0-9]+/origem/protecao-financeira$ {
+        proxy_read_timeout 120s;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $rede_query_backend prontorede-protecao-financeira;
+        proxy_pass http://$rede_query_backend:8000;
+    }
+
+    location ~ ^/reconciliacao-rede/atendimentos/[0-9]+/origem/(pre-validar|aplicar)$ {
+        proxy_read_timeout 120s;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $rede_origin_backend api_prontocardio_reconciliation_v6;
+        proxy_pass http://$rede_origin_backend:8000;
+    }
+
+    # ProntoGlosa Open Finance — balances and statements only
+    location ^~ /app_glosas/openfinance/ {
+        client_max_body_size 64k;
+        proxy_read_timeout 45s;
+        proxy_send_timeout 45s;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Host $http_host;
+        proxy_redirect off;
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $openfinance_service prontoglosa-openfinance-api;
+        rewrite ^/app_glosas/openfinance/(.*)$ /$1 break;
+        proxy_pass http://$openfinance_service:8000;
+    }
+
+
+    # Contas a Pagar: approved release, isolated from legacy API redeploys.
+    location ^~ /app_glosas/financeiro/contas-a-pagar/fornecedores-atualizacao/publico/ {
+        limit_req zone=supplier_api_portals burst=20 nodelay;
+        limit_req_status 429;
+        client_max_body_size 26m;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Host $http_host;
+        proxy_redirect off;
+        proxy_pass http://api_prontocardio_payables;
+    }
+
+    location ^~ /app_glosas/financeiro/contas-a-pagar/fornecedores-atualizacao/ {
+        client_max_body_size 26m;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Host $http_host;
+        proxy_redirect off;
+        proxy_pass http://api_prontocardio_payables;
+    }
+
+    location /app_glosas/financeiro/contas-a-pagar {
+        client_max_body_size 12m;  # boletos (API: 5 MB) e NFS-e em PDF (API: 10 MB)
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Host $http_host;
+        proxy_redirect off;
+        proxy_pass http://api_prontocardio_payables;
+    }
+
+    # Contas a Receber: mesmo release aprovado do Contas a Pagar (container payables).
+    location /app_glosas/financeiro/contas-a-receber {
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Host $http_host;
+        proxy_redirect off;
+        proxy_pass http://api_prontocardio_payables;
+    }
+
+    # PDF de recurso da Triagem e Configuração por Convênio (CNPJ do recurso):
+    # release aprovado do Git (#312, e8e41a3) no container payables.
+    location = /app_glosas/glosas/recurso.pdf {
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Host $http_host;
+        proxy_redirect off;
+        proxy_pass http://api_prontocardio_payables;
+    }
+
+    location = /app_glosas/prazos-recurso-convenio {
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Host $http_host;
+        proxy_redirect off;
+        proxy_pass http://api_prontocardio_payables;
+    }
+
+    # PDF de recurso da Follow-Up de Glosas: release aprovado do Git (#312) no
+    # container payables (cabeçalho com o usuário logado e CNPJ por convênio).
+    location = /app_glosas/financeiro/conciliacao-faturamento/glosas-pendentes/recurso.pdf {
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Host $http_host;
+        proxy_redirect off;
+        proxy_pass http://api_prontocardio_payables;
+    }
+
+
+    # Conferência fiscal do extrato médico (ProntoEscala): container dedicado do PR #310 (b8bba56).
+    location ^~ /biq/conferencia-nfs-medicos {
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Host $http_host;
+        proxy_redirect off;
+        proxy_pass http://api_prontocardio_conferencia_nfs;
+    }
+
+    # Let's Encrypt
+    ssl_certificate /etc/letsencrypt/live/apihpc.hospitalprontocardio.com.br/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/apihpc.hospitalprontocardio.com.br/privkey.pem;
+
+    keepalive_timeout 3600;
+
+    location = /autenticacao/redefinir-senha {
+        error_page 418 = @api_prontocardio_redefinir_senha;
+        if ($request_method = POST) {
+            return 418;
+        }
+        default_type text/html;
+        add_header Cache-Control "no-store";
+        alias /var/www/certbot/redefinir-senha.html;
+    }
+
+    location = /autenticacao/redefinir-senha/ {
+        error_page 418 = @api_prontocardio_redefinir_senha;
+        if ($request_method = POST) {
+            return 418;
+        }
+        default_type text/html;
+        add_header Cache-Control "no-store";
+        alias /var/www/certbot/redefinir-senha.html;
+    }
+
+    location @api_prontocardio_redefinir_senha {
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Host $http_host;
+        proxy_redirect off;
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $api_prontocardio_backend api_prontocardio;
+        proxy_pass http://$api_prontocardio_backend:8000;
+    }
+
+    location / {
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Host $http_host;
+        proxy_redirect off;
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $api_prontocardio_backend api_prontocardio;
+        proxy_pass http://$api_prontocardio_backend:8000;
+    }
+}
