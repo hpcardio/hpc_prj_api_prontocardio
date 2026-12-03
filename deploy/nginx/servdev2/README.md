@@ -13,12 +13,10 @@ A imagem oficial do nginx renderiza o template com `envsubst` ao iniciar. A úni
 | Rota | Upstream |
 |---|---|
 | `/app_glosas/financeiro/contas-a-pagar*`, `/app_glosas/financeiro/contas-a-receber*` | `api_prontocardio_payables` |
-| `= /app_glosas/glosas` (registro das tratativas de glosa) | `api_prontocardio_payables` |
-| `= /app_glosas/glosas/recurso.pdf` (PDF da Triagem) | `api_prontocardio_payables` |
-| `= /app_glosas/prazos-recurso-convenio` (Configuração por Convênio) | `api_prontocardio_payables` |
-| `= /app_glosas/financeiro/conciliacao-faturamento/glosas-pendentes/recurso.pdf` (PDF da Follow-Up) | `api_prontocardio_payables` |
 | `^~ /biq/conferencia-nfs-medicos` | `api_prontocardio_conferencia_nfs` |
 | `location /` do `apihpc` (rotas sem regra própria) | `api_prontocardio` (container padrão) |
+
+As rotas de glosas (`/app_glosas/glosas`, PDFs de recurso, Configuração por Convênio) ficam no container padrão, que roda a `main`: a Follow-Up grava e lê no mesmo processo e o cache da listagem é invalidado na hora.
 
 O template também tem regras próprias já existentes (Open Finance, origem da rede, fornecedores públicos), mantidas como estavam.
 

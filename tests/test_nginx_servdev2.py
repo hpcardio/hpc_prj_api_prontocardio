@@ -83,17 +83,6 @@ def test_upstreams_dos_releases_aprovados(texto):
 @pytest.mark.parametrize(
     ('rota', 'upstream'),
     [
-        ('= /app_glosas/glosas/recurso.pdf', 'http://api_prontocardio_payables'),
-        ('= /app_glosas/glosas', 'http://api_prontocardio_payables'),
-        (
-            '= /app_glosas/prazos-recurso-convenio',
-            'http://api_prontocardio_payables',
-        ),
-        (
-            '= /app_glosas/financeiro/conciliacao-faturamento/'
-            'glosas-pendentes/recurso.pdf',
-            'http://api_prontocardio_payables',
-        ),
         (
             '/app_glosas/financeiro/contas-a-pagar',
             'http://api_prontocardio_payables',
@@ -134,3 +123,19 @@ def test_compose_le_o_template_do_release_e_preserva_o_container():
     assert '"443:443"' in compose
     # O template nunca vem do checkout legado do api-rede.
     assert 'api-rede}/server/nginx.conf' not in compose
+
+
+@pytest.mark.parametrize(
+    'rota',
+    [
+        '= /app_glosas/glosas',
+        '= /app_glosas/glosas/recurso.pdf',
+        '= /app_glosas/prazos-recurso-convenio',
+        '= /app_glosas/financeiro/conciliacao-faturamento/'
+        'glosas-pendentes/recurso.pdf',
+    ],
+)
+def test_glosas_ficam_no_container_padrao_versionado(rotas_apihpc, rota):
+    # Gravação e leitura da Follow-Up no mesmo processo: o cache da
+    # listagem só é invalidado por gravações recebidas pelo próprio container.
+    assert rota not in rotas_apihpc

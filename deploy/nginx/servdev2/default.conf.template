@@ -125,7 +125,6 @@ server {
         add_header X-Scala-Angio-Release recovery-20261201 always;
     }
 
-
     location = /repasse-medico/scala/financeiro {
         resolver 127.0.0.11 valid=5s ipv6=off;
         set $scala_finance_backend api-prontocardio-scala-financeiro-20261201;
@@ -137,14 +136,12 @@ server {
         client_max_body_size 32k;
     }
 
-
     location = /reconciliacao-rede/pacientes/confirmar-vinculo {
         resolver 127.0.0.11 valid=5s ipv6=off;
         set $rede_vinculo_backend prontorede-vinculo-paciente;
         proxy_pass http://$rede_vinculo_backend:8000;
         client_max_body_size 4k;
     }
-
 
     location = /api/faturamento/contas-conferidas {
         proxy_read_timeout 120s;
@@ -155,7 +152,6 @@ server {
         set $rede_contas_backend prontorede-contas-conferidas;
         proxy_pass http://$rede_contas_backend:8000;
     }
-
 
     location = /reconciliacao-rede/atendimentos {
         proxy_read_timeout 120s;
@@ -213,7 +209,6 @@ server {
         proxy_pass http://$openfinance_service:8000;
     }
 
-
     # Contas a Pagar: approved release, isolated from legacy API redeploys.
     location ^~ /app_glosas/financeiro/contas-a-pagar/fornecedores-atualizacao/publico/ {
         limit_req zone=supplier_api_portals burst=20 nodelay;
@@ -264,57 +259,6 @@ server {
         proxy_redirect off;
         proxy_pass http://api_prontocardio_payables;
     }
-
-    # PDF de recurso da Triagem e Configuração por Convênio (CNPJ do recurso):
-    # release aprovado do Git (#312, e8e41a3) no container payables.
-    location = /app_glosas/glosas/recurso.pdf {
-        proxy_read_timeout 120s;
-        proxy_send_timeout 120s;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header Host $http_host;
-        proxy_redirect off;
-        proxy_pass http://api_prontocardio_payables;
-    }
-
-    # Registro das tratativas de glosa (Triagem e Follow-Up): release aprovado do
-    # Git com a trava contra tratativa duplicada do mesmo item.
-    location = /app_glosas/glosas {
-        proxy_read_timeout 120s;
-        proxy_send_timeout 120s;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header Host $http_host;
-        proxy_redirect off;
-        proxy_pass http://api_prontocardio_payables;
-    }
-
-    location = /app_glosas/prazos-recurso-convenio {
-        proxy_read_timeout 120s;
-        proxy_send_timeout 120s;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header Host $http_host;
-        proxy_redirect off;
-        proxy_pass http://api_prontocardio_payables;
-    }
-
-    # PDF de recurso da Follow-Up de Glosas: release aprovado do Git (#312) no
-    # container payables (cabeçalho com o usuário logado e CNPJ por convênio).
-    location = /app_glosas/financeiro/conciliacao-faturamento/glosas-pendentes/recurso.pdf {
-        proxy_read_timeout 120s;
-        proxy_send_timeout 120s;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header Host $http_host;
-        proxy_redirect off;
-        proxy_pass http://api_prontocardio_payables;
-    }
-
 
     # Conferência fiscal do extrato médico (ProntoEscala): container dedicado do PR #310 (b8bba56).
     location ^~ /biq/conferencia-nfs-medicos {
