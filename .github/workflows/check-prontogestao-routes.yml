@@ -19,5 +19,7 @@ jobs:
           python-version: '3.12'
       - name: Test static guard (standard library only)
         run: python -I -S -B -m unittest discover -s tests -p test_prontogestao_routes.py -v
+      - name: Test Remessas SUS accounting rules (standard library only)
+        run: python -I -S -B -m unittest discover -s tests -p test_biq_remessas_sus.py -v
       - name: Check checked-out application source
         run: python -I -S -B scripts/check_prontogestao_routes.py --root .

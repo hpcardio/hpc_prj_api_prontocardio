@@ -9,6 +9,7 @@ CONTRACTS = (
     ('biq_hemodinamica_painel', '/hemodinamica-painel'),
     ('biq_producao_painel', '/producao-painel'),
     ('biq_fluxo_pa_analise', '/fluxo-pa-analise'),
+    ('biq_remessas_sus', '/remessas-sus'),
 )
 PREFIX = '/biq/indicadores-hospitalares'
 
