@@ -13,6 +13,7 @@ A imagem oficial do nginx renderiza o template com `envsubst` ao iniciar. A úni
 | Rota | Upstream |
 |---|---|
 | `/app_glosas/financeiro/contas-a-pagar*`, `/app_glosas/financeiro/contas-a-receber*` | `api_prontocardio_payables` |
+| `= /app_glosas/glosas` (registro das tratativas de glosa) | `api_prontocardio_payables` |
 | `= /app_glosas/glosas/recurso.pdf` (PDF da Triagem) | `api_prontocardio_payables` |
 | `= /app_glosas/prazos-recurso-convenio` (Configuração por Convênio) | `api_prontocardio_payables` |
 | `= /app_glosas/financeiro/conciliacao-faturamento/glosas-pendentes/recurso.pdf` (PDF da Follow-Up) | `api_prontocardio_payables` |

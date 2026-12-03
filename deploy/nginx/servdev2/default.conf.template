@@ -278,6 +278,19 @@ server {
         proxy_pass http://api_prontocardio_payables;
     }
 
+    # Registro das tratativas de glosa (Triagem e Follow-Up): release aprovado do
+    # Git com a trava contra tratativa duplicada do mesmo item.
+    location = /app_glosas/glosas {
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Host $http_host;
+        proxy_redirect off;
+        proxy_pass http://api_prontocardio_payables;
+    }
+
     location = /app_glosas/prazos-recurso-convenio {
         proxy_read_timeout 120s;
         proxy_send_timeout 120s;

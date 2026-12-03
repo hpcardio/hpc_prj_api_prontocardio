@@ -84,6 +84,7 @@ def test_upstreams_dos_releases_aprovados(texto):
     ('rota', 'upstream'),
     [
         ('= /app_glosas/glosas/recurso.pdf', 'http://api_prontocardio_payables'),
+        ('= /app_glosas/glosas', 'http://api_prontocardio_payables'),
         (
             '= /app_glosas/prazos-recurso-convenio',
             'http://api_prontocardio_payables',
