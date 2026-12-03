@@ -1,3 +1,4 @@
+import hashlib
 import unicodedata
 from datetime import datetime
 from decimal import Decimal
@@ -426,6 +427,72 @@ def _resolver_registro_tratativa(
             if registro.sn_ativo == 'true'
         ),
         candidatos[-1],
+    )
+
+
+def _travar_item_glosa(session: Session, registro: RegistroGlosa) -> None:
+    """Serializa, na transação, gravações de tratativa do mesmo item.
+
+    Dois envios quase simultâneos do mesmo item (duplo clique, lote reenviado)
+    não enxergavam um ao outro e gravavam a mesma tratativa duas vezes.
+    """
+    bind = session.get_bind()
+    if bind is None or bind.dialect.name != 'postgresql':
+        return
+    chave = '|'.join(
+        str(valor if valor is not None else '')
+        for valor in (
+            registro.cd_remessa,
+            registro.cd_atendimento,
+            registro.conta,
+            registro.cd_lancamento,
+            registro.cd_prestador,
+        )
+    )
+    # bigint com sinal a partir do hash da chave do item
+    trava = int.from_bytes(
+        hashlib.sha256(chave.encode()).digest()[:8], 'big', signed=True
+    )
+    session.execute(
+        text('SELECT pg_advisory_xact_lock(:trava)'), {'trava': trava}
+    )
+
+
+def _tratativa_identica_existente(
+    session: Session,
+    registro: RegistroGlosa,
+    payload: RegistroGlosaCreate,
+) -> RegistroGlosa | None:
+    """Tratativa ativa idêntica do mesmo item (mesma linha, tipo, qtd e valor).
+
+    Busca pela chave exata da linha, sem a restrição do vínculo com o
+    demonstrativo; assim um reenvio reaproveita a tratativa já gravada mesmo
+    quando já existem cópias. Linhas legadas sem lançamento ficam de fora.
+    """
+    if not registro.cd_lancamento or payload.valor_recursado is None:
+        return None
+    candidatos = session.scalars(
+        select(RegistroGlosa)
+        .where(
+            RegistroGlosa.cd_remessa == registro.cd_remessa,
+            RegistroGlosa.cd_atendimento == registro.cd_atendimento,
+            RegistroGlosa.conta == registro.conta,
+            RegistroGlosa.cd_lancamento == registro.cd_lancamento,
+            RegistroGlosa.cd_prestador == registro.cd_prestador,
+            RegistroGlosa.sn_ativo == 'true',
+            RegistroGlosa.sn_glosado == payload.sn_glosado,
+            RegistroGlosa.qtd_recursado == payload.qtd_recursado,
+            RegistroGlosa.valor_recursado == payload.valor_recursado,
+        )
+        .order_by(RegistroGlosa.id.desc())
+    ).all()
+    return next(
+        (
+            candidato
+            for candidato in candidatos
+            if candidato.status_tratativa != 'pendente'
+        ),
+        None,
     )
 
 
@@ -1388,6 +1455,17 @@ def registrar_glosa(
         **payload.model_dump(exclude=REGISTRO_GLOSA_PAYLOAD_EXCLUDE),
         sn_ativo='true',
     )
+    _travar_item_glosa(session, registro_glosa)
+    tratativa_identica = _tratativa_identica_existente(
+        session, registro_glosa, payload
+    )
+    if tratativa_identica is not None:
+        return editar_glosa(
+            tratativa_identica.id,
+            payload,
+            usuario_atual,
+            session,
+        )
     registros_item = _registros_do_mesmo_item(
         registro_glosa,
         session,
