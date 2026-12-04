@@ -6551,6 +6551,25 @@ def _tratativas_demonstrativo_por_item(
     return dict(resultado)
 
 
+def _tratativas_por_linha_relatorio(
+    tratativas_por_item: dict[tuple, list[RegistroGlosa]],
+) -> dict[tuple, list[RegistroGlosa]]:
+    """Agrupa as tratativas pela chave da linha do relatório IPM.
+
+    Tratativas feitas a partir do demonstrativo também guardam o
+    id_registro da linha (6ª posição da chave). O relatório não tem esse
+    id, então a linha precisa enxergar as tratativas com e sem ele.
+    """
+    resultado: dict[tuple, dict[int, RegistroGlosa]] = defaultdict(dict)
+    for chave, registros in tratativas_por_item.items():
+        for registro in registros:
+            resultado[chave[:5]].setdefault(registro.id, registro)
+    return {
+        chave: [registros[id_registro] for id_registro in sorted(registros)]
+        for chave, registros in resultado.items()
+    }
+
+
 def _tratativas_da_linha_demonstrativo(
     tratativas_por_item: dict[tuple, list[RegistroGlosa]],
     chave_tratativa: tuple,
@@ -7485,10 +7504,15 @@ def _cards_relatorios_follow_up(  # noqa: PLR0912, PLR0913, PLR0915
     totais_portal_por_protocolo: dict[
         tuple[str, int], dict[str, Decimal]
     ] = defaultdict(dict)
-    tratativas_por_item = _tratativas_demonstrativo_por_item(
-        session,
-        {int(row['cd_remessa']) for row in rows},
+    tratativas_por_linha_relatorio = _tratativas_por_linha_relatorio(
+        _tratativas_demonstrativo_por_item(
+            session,
+            {int(row['cd_remessa']) for row in rows},
+        )
     )
+    itens_tratativas_por_card: dict[
+        tuple[str, int], list[tuple[dict, list[RegistroGlosa]]]
+    ] = defaultdict(list)
     for row in rows:
         codigo_remessa = int(row['cd_remessa'])
         numero_processo = str(row['numero_processo'] or '').strip()
@@ -7646,15 +7670,18 @@ def _cards_relatorios_follow_up(  # noqa: PLR0912, PLR0913, PLR0915
             conta,
             row['cd_lancamento'],
         )
-        registros_item = tratativas_por_item.get(chave_tratativa, [])
+        registros_item = tratativas_por_linha_relatorio.get(
+            chave_tratativa,
+            [],
+        )
         if codigo_glosa:
             registros_item = [
                 registro
                 for registro in registros_item
                 if registro.motivo_glosa == codigo_glosa
             ]
-        _aplicar_tratativas_item_demonstrativo(item, registros_item)
         chave_card = (numero_processo.casefold(), codigo_remessa)
+        itens_tratativas_por_card[chave_card].append((item, registros_item))
         card = cards_map.setdefault(
             chave_card,
             {
@@ -7713,12 +7740,6 @@ def _cards_relatorios_follow_up(  # noqa: PLR0912, PLR0913, PLR0915
             card['valor_itens'] += valor_item
             itens_totalizados[chave_card].add(id_item_relatorio)
         card['valor_glosado'] += valor_glosa
-        card['valor_total_tratado'] += item['valor_total_tratado']
-        card['valor_glosa_pendente'] += item['valor_pendente']
-        card['possui_recurso'] = (
-            card['possui_recurso']
-            or item['registro_recusa'] is not None
-        )
         codigo_paciente = int(row['cd_paciente'] or 0)
         paciente_card = pacientes_map[chave_card].setdefault(
             (codigo_paciente, nome_paciente.casefold()),
@@ -7746,10 +7767,34 @@ def _cards_relatorios_follow_up(  # noqa: PLR0912, PLR0913, PLR0915
                 id_item_relatorio
             )
         paciente_card['valor_glosado'] += valor_glosa
-        paciente_card['valor_total_tratado'] += item[
-            'valor_total_tratado'
-        ]
         paciente_card['itens'].append(item)
+
+    # Tratado e pendente só são somados depois de distribuir as tratativas
+    # entre as linhas do card, como no detalhe da remessa: linhas repetidas
+    # do relatório não podem receber a mesma tratativa duas vezes.
+    for chave_card, itens_tratativas in itens_tratativas_por_card.items():
+        _distribuir_tratativas_itens_demonstrativo(itens_tratativas)
+        card = cards_map[chave_card]
+        itens_card = [item for item, _registros in itens_tratativas]
+        card['valor_total_tratado'] = sum(
+            (item['valor_total_tratado'] for item in itens_card),
+            Decimal('0.00'),
+        )
+        card['valor_glosa_pendente'] = sum(
+            (item['valor_pendente'] for item in itens_card),
+            Decimal('0.00'),
+        )
+        card['possui_recurso'] = any(
+            item['registro_recusa'] is not None for item in itens_card
+        )
+        for paciente_card in pacientes_map[chave_card].values():
+            paciente_card['valor_total_tratado'] = sum(
+                (
+                    item['valor_total_tratado']
+                    for item in paciente_card['itens']
+                ),
+                Decimal('0.00'),
+            )
 
     chaves_remover = []
     for chave, card in cards_map.items():
