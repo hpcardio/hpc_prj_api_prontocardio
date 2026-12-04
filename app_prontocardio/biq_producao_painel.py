@@ -66,7 +66,7 @@ CONSULTA_AGREGADA_TODOS = _aggregation_query(CONSULTA_PRODUCAO_TODOS)
 # CalendarDAX is shared by all insurers/groups in the source model. Its last
 # date must not become the selected insurer's last event when projecting.
 def _calendar_query(recent=False):
-    bound = 'a.dt_atendimento >= TRUNC((SELECT MAX(mx.dt_atendimento) FROM dbamv.atendime mx)) AND ' if recent else ''
+    bound = 'a.dt_atendimento >= :cal_inicio AND ' if recent else ''
     return f"""
 SELECT data FROM (
   SELECT TRUNC(a.dt_atendimento) AS data
@@ -91,6 +91,7 @@ SELECT data FROM (
 
 CONSULTA_FIM_CALENDARIO = _calendar_query()
 CONSULTA_FIM_CALENDARIO_RECENTE = _calendar_query(recent=True)
+CONSULTA_ULTIMO_ATENDIMENTO = 'SELECT MAX(mx.dt_atendimento) FROM dbamv.atendime mx'
 
 
 def _pbix_month_days(month):
@@ -164,9 +165,15 @@ def consultar_producao(session, data_inicio, data_fim, grupo, cd_convenio=None, 
         data_inicio=data_inicio, data_fim_exclusiva=data_fim + timedelta(days=1),
         grupo=grupo, cd_convenio=cd_convenio or None,
     )).mappings().all()
-    end = session.execute(text(CONSULTA_FIM_CALENDARIO_RECENTE)).scalar()
-    if end is None:
-        end = session.execute(text(CONSULTA_FIM_CALENDARIO)).scalar()
+    # An explicit date bind lets Oracle use the attendance-date index instead of
+    # estimating a range from a scalar subquery. The calendar remains global.
+    anchor = session.execute(text(CONSULTA_ULTIMO_ATENDIMENTO)).scalar()
+    end = None
+    if anchor is not None:
+        day = anchor.date() if isinstance(anchor, datetime) else anchor
+        end = session.execute(text(CONSULTA_FIM_CALENDARIO_RECENTE), {'cal_inicio': day}).scalar()
+        if end is None:
+            end = session.execute(text(CONSULTA_FIM_CALENDARIO)).scalar()
     total, latest = 0, None
     daily, monthly, insurers = {}, {}, []
     for row in rows:
