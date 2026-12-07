@@ -1,5 +1,5 @@
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import wraps
@@ -82,6 +82,8 @@ from app_prontocardio.security import valida_token_usuario_atual
 from app_prontocardio.services import associacao_maida, followup_cache
 from app_prontocardio.services.importacao_glosas_ipm import (
     indexar_itens_oracle,
+    normalizar_carteira,
+    normalizar_texto,
     resolver_correspondencia_item_oracle,
 )
 from app_prontocardio.services.pdf_recurso_glosa import (
@@ -112,6 +114,7 @@ CRITERIOS_ASSOCIACAO_ITEM_MANUAL = {
     'atendimento_guia_coalesce_servico_valor',
     'lancamento_pro_fat_carteira_valor',
 }
+CRITERIO_ASSOCIACAO_ITEM_GUIA_CARTEIRA = 'guia_carteira_conferencia_manual'
 ORACLE_IN_CHUNK_SIZE = 900
 MESES_POR_ANO = 12
 MENSAGEM_VALORES_DIVERGENTES = (
@@ -3234,6 +3237,93 @@ def _serializar_item_oracle_associacao(
     }
 
 
+def _data_sem_hora(valor) -> date | None:
+    if isinstance(valor, datetime):
+        return valor.date()
+    if isinstance(valor, date):
+        return valor
+    return None
+
+
+def _itens_mesma_guia_carteira(
+    pendencia: Mapping, itens: Iterable[Mapping]
+) -> list[Mapping]:
+    """Lançamentos MV da mesma guia/senha e carteira da glosa pendente.
+
+    Usado quando o código de procedimento enviado pelo convênio diverge
+    do cadastrado no MV: a decisão fica com o usuário, que confere a
+    comparação exibida na tela de associação manual.
+    """
+    guia = normalizar_texto(pendencia.get('numero_guia_senha'))
+    if not guia:
+        return []
+    carteira = normalizar_carteira(pendencia.get('codigo_beneficiario'))
+    valor = _money(pendencia.get('valor_processado'))
+    data_realizacao = _data_sem_hora(pendencia.get('data_realizacao'))
+    candidatos = []
+    chaves = set()
+    for item in itens:
+        if item.get('cd_remessa') is None:
+            continue
+        guias_item = {
+            normalizar_texto(item.get('nr_guia')),
+            normalizar_texto(item.get('cd_senha')),
+        }
+        if guia not in guias_item:
+            continue
+        carteira_item = normalizar_carteira(item.get('nr_carteira'))
+        if carteira and carteira_item and carteira != carteira_item:
+            continue
+        chave = (
+            int(item['cd_remessa']),
+            int(item['cd_reg']),
+            int(item['cd_lancamento']),
+        )
+        if chave in chaves:
+            continue
+        chaves.add(chave)
+        candidatos.append(item)
+
+    def ordem(item: Mapping) -> tuple:
+        datas_item = {
+            _data_sem_hora(item.get('dt_lancamento')),
+            _data_sem_hora(item.get('dt_atendimento')),
+        }
+        return (
+            _money(item.get('vl_total_conta')) != valor,
+            data_realizacao is None or data_realizacao not in datas_item,
+            int(item['cd_remessa']),
+            int(item['cd_reg']),
+            int(item['cd_lancamento']),
+        )
+
+    return sorted(candidatos, key=ordem)
+
+
+def _candidatos_livres_associacao_item(
+    itens: Iterable[Mapping],
+    criterio: str | None,
+    *,
+    chave_atual: tuple[int, int, int] | None,
+    alvos_ocupados: set[tuple[int, int, int]],
+) -> list[dict]:
+    candidatos = []
+    chaves_vistas = set()
+    for item in itens:
+        chave_item = (
+            int(item['cd_remessa']),
+            int(item['cd_reg']),
+            int(item['cd_lancamento']),
+        )
+        if chave_item in chaves_vistas:
+            continue
+        chaves_vistas.add(chave_item)
+        if chave_item != chave_atual and chave_item in alvos_ocupados:
+            continue
+        candidatos.append(_serializar_item_oracle_associacao(item, criterio))
+    return candidatos
+
+
 def _resolver_candidatos_associacao_item(
     session_oracle: Session,
     pendencia: Mapping,
@@ -3268,6 +3358,20 @@ def _resolver_candidatos_associacao_item(
         candidatos.append(
             _serializar_item_oracle_associacao(
                 item, correspondencia.criterio
+            )
+        )
+    for item in _itens_mesma_guia_carteira(pendencia, itens):
+        chave = (
+            int(item['cd_remessa']),
+            int(item['cd_reg']),
+            int(item['cd_lancamento']),
+        )
+        if chave in chaves:
+            continue
+        chaves.add(chave)
+        candidatos.append(
+            _serializar_item_oracle_associacao(
+                item, CRITERIO_ASSOCIACAO_ITEM_GUIA_CARTEIRA
             )
         )
     return correspondencia.criterio, candidatos
@@ -3314,24 +3418,30 @@ def _validar_associacao_item_manual(  # noqa: PLR0913
     pendencia = _buscar_pendencia_associacao_item(
         session, glosa_id_registro
     )
-    criterio, candidatos = _resolver_candidatos_associacao_item(
+    _, candidatos = _resolver_candidatos_associacao_item(
         session_oracle, pendencia, {cd_remessa}
     )
     chave_escolhida = (cd_remessa, conta, cd_lancamento)
-    if not any(
+    escolhido = next(
         (
-            item['cd_remessa'], item['conta'], item['cd_lancamento']
-        )
-        == chave_escolhida
-        for item in candidatos
-    ):
+            item
+            for item in candidatos
+            if (
+                item['cd_remessa'], item['conta'], item['cd_lancamento']
+            )
+            == chave_escolhida
+        ),
+        None,
+    )
+    if escolhido is None:
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
             detail=(
-                'O lançamento escolhido não corresponde à guia, ao '
-                'procedimento e ao beneficiário/carteira do item glosado.'
+                'O lançamento escolhido não pertence à mesma guia e '
+                'beneficiário/carteira do item glosado.'
             ),
         )
+    criterio = escolhido['criterio_correspondencia']
     filtro_id = (
         (AssociacaoItemIpmManual.id != associacao_id,)
         if associacao_id is not None
@@ -3977,11 +4087,12 @@ def consultar_associacoes_remessas_ipm(  # noqa: PLR0912, PLR0913, PLR0915
         _, itens_oracle_por_remessa = _itens_oracle_remessas_ipm(
             session_oracle, codigos_candidatos
         )
-        indice_itens_oracle = indexar_itens_oracle(
+        itens_oracle_candidatos = [
             item
             for itens in itens_oracle_por_remessa.values()
             for item in itens
-        )
+        ]
+        indice_itens_oracle = indexar_itens_oracle(itens_oracle_candidatos)
         itens_oracle_por_chave = {
             (
                 int(item['cd_remessa']),
@@ -4007,30 +4118,27 @@ def consultar_associacoes_remessas_ipm(  # noqa: PLR0912, PLR0913, PLR0915
                 if associacao is not None
                 else None
             )
-            candidatos = []
-            chaves_vistas = set()
-            for item in correspondencia.itens:
-                chave_item = (
-                    int(item['cd_remessa']),
-                    int(item['cd_reg']),
-                    int(item['cd_lancamento']),
-                )
-                if chave_item in chaves_vistas:
-                    continue
-                chaves_vistas.add(chave_item)
-                ocupante = alvos_manuais_ocupados.get(chave_item)
-                if (
-                    chave_item != chave_atual
-                    and (
-                        ocupante is not None
-                        or chave_item in alvos_automaticos_ocupados
-                    )
-                ):
-                    continue
-                candidatos.append(
-                    _serializar_item_oracle_associacao(
-                        item, correspondencia.criterio
-                    )
+            candidatos = _candidatos_livres_associacao_item(
+                correspondencia.itens,
+                correspondencia.criterio,
+                chave_atual=chave_atual,
+                alvos_ocupados=(
+                    set(alvos_manuais_ocupados) | alvos_automaticos_ocupados
+                ),
+            )
+            if not candidatos:
+                # Código do convênio divergente do MV: oferece os
+                # lançamentos da mesma guia e carteira para conferência.
+                candidatos = _candidatos_livres_associacao_item(
+                    _itens_mesma_guia_carteira(
+                        registro, itens_oracle_candidatos
+                    ),
+                    CRITERIO_ASSOCIACAO_ITEM_GUIA_CARTEIRA,
+                    chave_atual=chave_atual,
+                    alvos_ocupados=(
+                        set(alvos_manuais_ocupados)
+                        | alvos_automaticos_ocupados
+                    ),
                 )
             registro['correspondencias_oracle'] = candidatos
             registro['correspondencia_unica'] = len(candidatos) == 1

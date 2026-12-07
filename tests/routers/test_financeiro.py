@@ -2239,6 +2239,121 @@ def test_cria_edita_e_exclui_associacao_manual_de_item(monkeypatch):
     assert session.excluido is editada
 
 
+def _item_oracle_associacao_guia(
+    cd_lancamento, cd_pro_fat, cd_tuss, valor, **dados
+):
+    return {
+        'cd_remessa': 19001,
+        'cd_reg': 400001,
+        'cd_lancamento': cd_lancamento,
+        'cd_atendimento': 900001,
+        'cd_paciente': 800001,
+        'nm_paciente': 'PACIENTE TESTE',
+        'nr_guia': dados.get('guia', '700001'),
+        'cd_senha': None,
+        'nr_carteira': dados.get('carteira', '1000000001'),
+        'cd_pro_fat': cd_pro_fat,
+        'cd_tuss': cd_tuss,
+        'descricao': f'ITEM {cd_lancamento}',
+        'dt_atendimento': date(2026, 7, 1),
+        'dt_competencia': date(2026, 7, 1),
+        'dt_lancamento': date(2026, 7, 1),
+        'qt_lancamento': Decimal('1'),
+        'vl_total_conta': Decimal(valor),
+    }
+
+
+PENDENCIA_CODIGO_DIVERGENTE = {
+    'id_registro': 'registro-divergente',
+    'numero_processo': 'P000001/2026',
+    'numero_protocolo': '7000001',
+    'data_realizacao': date(2026, 7, 1),
+    'numero_guia_senha': '700001',
+    'codigo_beneficiario': '1000000001',
+    # O convênio enviou um dígito a mais em relação ao TUSS do MV.
+    'codigo_servico': '998320762',
+    'codigo_glosa': '1707',
+    'valor_processado': Decimal('0.78'),
+    'valor_glosa': Decimal('0.78'),
+}
+
+
+def test_associacao_manual_oferece_itens_da_mesma_guia_quando_codigo_diverge():
+    itens = [
+        _item_oracle_associacao_guia(4, '90438787', None, '0.03'),
+        _item_oracle_associacao_guia(7, '79167772', '99830762', '0.78'),
+        _item_oracle_associacao_guia(
+            8, '79167772', '99830762', '0.78', guia='700002'
+        ),
+        _item_oracle_associacao_guia(
+            9, '79167772', '99830762', '0.78', carteira='1000000002'
+        ),
+    ]
+
+    estrita = financeiro.resolver_correspondencia_item_oracle(
+        PENDENCIA_CODIGO_DIVERGENTE,
+        financeiro.indexar_itens_oracle(itens),
+        criterios_permitidos=financeiro.CRITERIOS_ASSOCIACAO_ITEM_MANUAL,
+    )
+    candidatos = financeiro._itens_mesma_guia_carteira(
+        PENDENCIA_CODIGO_DIVERGENTE, itens
+    )
+
+    assert estrita.itens == ()
+    # Só a mesma guia e carteira; o lançamento de mesmo valor vem primeiro.
+    assert [item['cd_lancamento'] for item in candidatos] == [7, 4]
+
+
+def test_validacao_aceita_lancamento_da_mesma_guia_com_codigo_divergente(
+    monkeypatch,
+):
+    class Sessao:
+        def scalar(self, _query, _params=None):
+            return None
+
+    itens = [
+        _item_oracle_associacao_guia(4, '90438787', None, '0.03'),
+        _item_oracle_associacao_guia(7, '79167772', '99830762', '0.78'),
+        _item_oracle_associacao_guia(
+            8, '79167772', '99830762', '0.78', guia='700002'
+        ),
+    ]
+    monkeypatch.setattr(
+        financeiro,
+        '_buscar_pendencia_associacao_item',
+        lambda *_args: PENDENCIA_CODIGO_DIVERGENTE,
+    )
+    monkeypatch.setattr(
+        financeiro,
+        '_itens_oracle_remessas_ipm',
+        lambda *_args: ({}, {19001: itens}),
+    )
+    monkeypatch.setattr(financeiro, '_tabela_ipm_existe', lambda *_: False)
+
+    pendencia, criterio = financeiro._validar_associacao_item_manual(
+        Sessao(),
+        object(),
+        glosa_id_registro='registro-divergente',
+        cd_remessa=19001,
+        conta=400001,
+        cd_lancamento=7,
+    )
+
+    assert pendencia is PENDENCIA_CODIGO_DIVERGENTE
+    assert criterio == financeiro.CRITERIO_ASSOCIACAO_ITEM_GUIA_CARTEIRA
+
+    with pytest.raises(HTTPException) as erro:
+        financeiro._validar_associacao_item_manual(
+            Sessao(),
+            object(),
+            glosa_id_registro='registro-divergente',
+            cd_remessa=19001,
+            conta=400001,
+            cd_lancamento=8,
+        )
+    assert erro.value.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+
+
 def test_validacao_aceita_competencia_distinta_indicada_pelo_portal(
     monkeypatch,
 ):
