@@ -31,6 +31,7 @@ from app_prontocardio.routers import (
     cuidados_paciente,
     ecg_worklist,
     evolucoes,
+    faltosos,
     farmacia,
     faturamento_rede,
     financeiro,
@@ -176,6 +177,7 @@ app.include_router(agenda_medica.router)
 app.include_router(pronto_escala.router)
 app.include_router(evolucoes.router)
 app.include_router(operacional.router)
+app.include_router(faltosos.router)
 app.include_router(rastreio_prescricoes.router)
 app.include_router(cuidados_paciente.router)
 app.include_router(cuidados_paciente.operational_router)
