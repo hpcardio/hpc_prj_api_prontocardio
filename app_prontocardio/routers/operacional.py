@@ -75,6 +75,13 @@ class AtribuirTratativaInput(BaseModel):
     motivo: str = Field(min_length=5, max_length=1000)
 
 
+def _e_integracao_g4flex(usuario: Usuario) -> bool:
+    return (
+        usuario.perfil == 'integracao'
+        and getattr(usuario, 'email', None) == 'g4flex@hospitalprontocardio.com.br'
+    )
+
+
 def _exigir_acesso_confirmacoes(
     usuario: Usuario, *, escrita: bool = False
 ) -> Usuario:
@@ -338,7 +345,8 @@ def consultar_confirmacoes_agendamentos(
     limite: int = Query(default=500, ge=1, le=1000),
 ):
     """Lista agendamentos e a última confirmação registrada no MV."""
-    _exigir_acesso_confirmacoes(usuario)
+    if not _e_integracao_g4flex(usuario):
+        _exigir_acesso_confirmacoes(usuario)
     _validar_periodo_confirmacoes(data_inicio, data_fim)
     params: dict[str, object] = {
         'data_inicio': data_inicio,
@@ -450,7 +458,8 @@ def registrar_confirmacao_contato(
     session_postgres: SessionPostgres,
 ):
     """Registra no MV a resposta recebida por uma integração de contato."""
-    _exigir_acesso_confirmacoes(usuario, escrita=True)
+    if not _e_integracao_g4flex(usuario):
+        _exigir_acesso_confirmacoes(usuario, escrita=True)
     marcador = f'[ID_EXTERNO:{payload.id_mensagem_externa}]'
     tratativa = None
     try:
