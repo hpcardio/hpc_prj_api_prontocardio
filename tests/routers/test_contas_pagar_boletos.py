@@ -103,7 +103,7 @@ def _hoje(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _nota_normal(monkeypatch, request):
-    if request.node.name != 'test_status_da_nota_combina_xml_e_portal':
+    if request.node.name != 'test_status_da_nota_combina_cancelamento_e_situacao_do_emissor_nacional':
         monkeypatch.setattr(rota, 'status_da_nota', lambda *a: 'NORMAL')
 
 
@@ -214,7 +214,7 @@ def test_fila_filtra_notas_prontas():
                'participacao': Decimal('1'), 'usuario_id': 1, 'atualizado_em': None, 'cd_fornecedor': 1}]
     boletos = [{'prestador_cnpj': '11222333000181', 'numero_nfse': '123', 'quantidade': 1,
                 'soma': Decimal('1500.50'), 'primeiro_vencimento': HOJE, 'com_divergencia': False, 'fora_do_prazo': True}]
-    postgres = FakeSession([[True], [False], [nota_fila, sem_boleto], regras, [], boletos])
+    postgres = FakeSession([[True], [nota_fila, sem_boleto], regras, [], boletos])
     oracle = FakeSession([[], EMPRESAS])
 
     resposta = rota_nfse.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='pronta')
@@ -238,10 +238,17 @@ def test_nota_cancelada_no_iss_nao_aceita_boleto(monkeypatch):
     assert postgres.commits == 0
 
 
-def test_status_da_nota_combina_xml_e_portal():
-    assert rota.status_da_nota(FakeSession([[True], ['CANCELADA'], [None]]), '1', '2') == 'CANCELADA'
-    assert rota.status_da_nota(FakeSession([[True], ['NORMAL'], [None]]), '1', '2') == 'NORMAL'
-    assert rota.status_da_nota(FakeSession([[False], [None]]), '1', '2') is None
+def test_status_da_nota_combina_cancelamento_e_situacao_do_emissor_nacional():
+    def sessao(xml, portal):
+        return FakeSession([[{'situacao_xml': xml, 'situacao_portal': portal}]])
+
+    assert rota.status_da_nota(sessao(None, 'CANCELADA'), '1', '2') == 'CANCELADA'
+    assert rota.status_da_nota(sessao(None, 'NORMAL'), '1', '2') == 'NORMAL'
+    assert rota.status_da_nota(sessao('CANCELADA', 'NORMAL'), '1', '2') == 'CANCELADA'
+    assert rota.status_da_nota(FakeSession([[]]), '1', '2') is None
+    sql = str(rota.SQL_SITUACAO)
+    assert 'LEFT JOIN api_prontocardio.nfse_xml_tomador_situacao' not in sql
+    assert 'situacao_portal' in sql
 
 
 # ------------------------------------------------------- prazo de 3 dias úteis
@@ -397,7 +404,7 @@ def test_nota_enviada_ao_financeiro_sai_de_a_lancar():
         {'prestador_cnpj': '11222333000181', 'numero_nfse': '125', 'quantidade': 1, 'soma': Decimal('9'),
          'primeiro_vencimento': HOJE, 'com_divergencia': True, 'fora_do_prazo': False},
     ]
-    postgres = FakeSession([[True], [False], [nota_fila, sem_boleto, divergente], regras, [], boletos])
+    postgres = FakeSession([[True], [nota_fila, sem_boleto, divergente], regras, [], boletos])
     oracle = FakeSession([[], EMPRESAS])
 
     resposta = rota_nfse.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='pendente')

@@ -23,7 +23,6 @@ from app_prontocardio.database import get_session_oracle, get_session_postgres
 from app_prontocardio.routers.biq import ValidaUsuarioAtual
 from app_prontocardio.routers.contas_pagar_nfse import (
     SQL_TABELA_NFSE,
-    SQL_TABELA_SITUACAO,
     nfse_cancelada,
     status_nfse,
 )
@@ -57,9 +56,8 @@ SELECT n.prestador_cnpj, n.prestador_razao_social, n.numero_nfse, n.data_hora,
        CASE WHEN coalesce(n.cancelamento_data_hora, '') <> ''
               OR coalesce(n.motivo_cancelamento_nfse, '') <> ''
             THEN 'CANCELADA' END AS situacao_xml,
-       {situacao_portal}
+       n.situacao_portal
   FROM {fonte} n
-  {join_situacao}
  WHERE n.data_hora IS NOT NULL
    AND (n.data_hora AT TIME ZONE 'America/Sao_Paulo')::date >= CAST(:desde AS date)
    AND (n.data_hora AT TIME ZONE 'America/Sao_Paulo')::date < CAST(:ate AS date)
@@ -67,16 +65,6 @@ SELECT n.prestador_cnpj, n.prestador_razao_social, n.numero_nfse, n.data_hora,
 SQL_NOTAS = text(_SQL_NOTAS.format(
     retencoes=', '.join(f'n.{c}' for c in RETENCOES),
     fonte=FONTE_NFSE_RECEBIDAS,
-    situacao_portal='s.situacao AS situacao_portal',
-    join_situacao="""LEFT JOIN api_prontocardio.nfse_xml_tomador_situacao s
-         ON s.prestador_cnpj = regexp_replace(n.prestador_cnpj, '\\D', '', 'g')
-        AND s.numero_nfse = n.numero_nfse""",
-))
-SQL_NOTAS_SEM_SITUACAO = text(_SQL_NOTAS.format(
-    retencoes=', '.join(f'n.{c}' for c in RETENCOES),
-    fonte=FONTE_NFSE_RECEBIDAS,
-    situacao_portal='NULL AS situacao_portal',
-    join_situacao='',
 ))
 
 # DDL sob demanda (como as NFS-e manuais): sem migração Alembic, para não
@@ -187,9 +175,8 @@ def _data_emissao(valor) -> date | None:
 def _notas(session: Session, competencia: date) -> list[Nota]:
     if not session.execute(SQL_TABELA_NFSE).scalar_one():
         return []
-    sql = SQL_NOTAS if session.execute(SQL_TABELA_SITUACAO).scalar_one() else SQL_NOTAS_SEM_SITUACAO
     desde, ate = janela_emissao(competencia)
-    linhas = session.execute(sql, {'desde': desde.isoformat(), 'ate': ate.isoformat()}).mappings().all()
+    linhas = session.execute(SQL_NOTAS, {'desde': desde.isoformat(), 'ate': ate.isoformat()}).mappings().all()
     notas = []
     for linha in linhas:
         if nfse_cancelada(status_nfse(linha['situacao_xml'], linha['situacao_portal'])):

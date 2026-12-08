@@ -2,11 +2,21 @@
 """NFS-e de outros municípios cadastradas pelo PDF (DANFSe) na tela NFS-e do setor.
 
 Ficam numa tabela própria (``contas_pagar_nfse_manuais``), com as mesmas
-colunas que a fila usa de ``nfse_xml_tomador`` (tabela da extração do ISS
-Fortaleza, gerida pelo dlt da DAG; o Receita Certa não grava nela). As
-consultas da fila, dos boletos, da simulação e da importação leem
-``FONTE_NFSE_RECEBIDAS``: a união das duas. Assim a nota de outro município
-segue o mesmo caminho das de Fortaleza.
+colunas que a fila usa das NFS-e recebidas. As consultas da fila, dos boletos,
+da simulação, da importação e da conferência BIQ leem ``FONTE_NFSE_RECEBIDAS``,
+a união de:
+
+1. ``nfse_nacional_recebidas`` (DAG ``extracao_nfse_nacional_recebidas``, tela
+   Visualizar do Emissor Nacional): fonte principal (``origem_nfse='nacional'``);
+2. ``nfse_xml_tomador`` (XML do ISS Fortaleza, DAG ``extracao_nfse_tomador``)
+   só para a nota que não está no Emissor Nacional (``origem_nfse='iss'``):
+   notas do sistema municipal não espelhadas e tomadores sem login no nacional;
+3. as notas cadastradas pelo PDF (``origem_nfse='pdf'``), exceto as que já
+   chegaram pelo Emissor Nacional (mesmo prestador + número ou mesma chave).
+
+O número da NFS-e é o mesmo nos dois portais, então os vínculos por
+prestador + número (boletos, envios, MV) seguem valendo. O Receita Certa não
+grava nas tabelas das DAGs.
 
 Ciclo: ``rascunho`` (PDF lido, aguardando conferência) -> ``ativa`` (na fila)
 -> ``excluida`` (cadastro desfeito antes de ir para o MV).
@@ -69,19 +79,86 @@ DDL_NFSE_MANUAIS = (
 )
 
 
-def _colunas(manual: bool) -> str:
+TABELA_NFSE_NACIONAL = 'api_prontocardio.nfse_nacional_recebidas'
+
+# Situação pelos eventos da nota no Emissor Nacional, no vocabulário que a fila já usa.
+SITUACAO_NACIONAL = (
+    "CASE situacao_nfse WHEN 'gerada' THEN 'NORMAL' WHEN 'cancelada' THEN 'CANCELADA'"
+    " WHEN 'substituida' THEN 'SUBSTITUIDA' END"
+)
+
+# Colunas do Emissor Nacional convertidas para o formato que a fila usava no XML do ISS.
+_CONVERSAO_NACIONAL = {
+    # O portal mostra a alíquota em %; a fila usa fração (0.05 = 5%).
+    'aliquota': '(aliquota / 100)::text',
+    # Código de Tributação Nacional "100202" -> item da LC 116 "1002".
+    'codigo_item_lista_servico': "NULLIF(ltrim(left(codigo_item_lista_servico, 4), '0'), '')",
+}
+
+# Campos que o espelho lia do XML (xml_campos), montados com os dados da tela Visualizar.
+_XML_CAMPOS_NACIONAL = (
+    "jsonb_build_object('nfse_infnfse_chaveacesso', chave_acesso,"
+    " 'nfse_infnfse_identificacaorps_numero', numero_dps,"
+    " 'nfse_infnfse_identificacaorps_serie', serie_dps,"
+    " 'nfse_infnfse_optantesimplesnacional', prestador_simples_nacional)::text"
+)
+
+
+TABELA_NFSE_ISS = 'api_prontocardio.nfse_xml_tomador'
+
+# Situação lida na lista do portal ISS (tabela de apoio da DAG extracao_nfse_tomador).
+_SITUACAO_ISS = (
+    "(SELECT {campo} FROM api_prontocardio.nfse_xml_tomador_situacao s"
+    " WHERE s.prestador_cnpj = regexp_replace(t.prestador_cnpj, '\\D', '', 'g')"
+    " AND s.numero_nfse = t.numero_nfse)"
+)
+
+
+def _colunas_iss() -> str:
     partes = [f'{c}::text AS {c}' for c in CAMPOS_NFSE]
-    partes += [(f'NULL::text AS {c}' if manual else f'{c}::text AS {c}') for c in CAMPOS_SO_XML]
+    partes += [f'{c}::text AS {c}' for c in CAMPOS_SO_XML]
+    partes += [
+        'data_hora', "'iss'::text AS origem_nfse", 'NULL::bigint AS nfse_manual_id',
+        f"{_SITUACAO_ISS.format(campo='s.situacao')}::text AS situacao_portal",
+        f"{_SITUACAO_ISS.format(campo='s.atualizado_em')}::timestamptz AS situacao_consultada_em",
+        'NULL::text AS chave_acesso',
+    ]
+    return ', '.join(partes)
+
+
+def _colunas(manual: bool) -> str:
+    if manual:
+        partes = [f'{c}::text AS {c}' for c in CAMPOS_NFSE]
+        partes += [f'NULL::text AS {c}' for c in CAMPOS_SO_XML]
+    else:
+        partes = [f'{_CONVERSAO_NACIONAL.get(c, f"{c}::text")} AS {c}' for c in CAMPOS_NFSE]
+        so_xml = {
+            'cancelamento_data_hora': 'cancelamento_data_hora::text',
+            'motivo_cancelamento_nfse': 'motivo_cancelamento_nfse::text',
+            'xml_campos': _XML_CAMPOS_NACIONAL,
+            'xml_documento': 'NULL::text',  # o XML do Emissor Nacional exige captcha
+        }
+        partes += [f'{so_xml[c]} AS {c}' for c in CAMPOS_SO_XML]
     partes.append('data_hora')
-    partes.append("'pdf'::text AS origem_nfse" if manual else "'iss'::text AS origem_nfse")
+    partes.append("'pdf'::text AS origem_nfse" if manual else "'nacional'::text AS origem_nfse")
     partes.append('id AS nfse_manual_id' if manual else 'NULL::bigint AS nfse_manual_id')
+    partes.append('NULL::text AS situacao_portal' if manual else f'({SITUACAO_NACIONAL})::text AS situacao_portal')
+    partes.append('NULL::timestamptz AS situacao_consultada_em' if manual else 'extraido_em AS situacao_consultada_em')
+    partes.append('chave_acesso::text AS chave_acesso')
     return ', '.join(partes)
 
 
 # Use como "FROM {FONTE_NFSE_RECEBIDAS} n".
 FONTE_NFSE_RECEBIDAS = (
-    f"(SELECT {_colunas(False)} FROM api_prontocardio.nfse_xml_tomador"
-    f" UNION ALL SELECT {_colunas(True)} FROM api_prontocardio.contas_pagar_nfse_manuais WHERE status = 'ativa')"
+    f"(SELECT {_colunas(False)} FROM {TABELA_NFSE_NACIONAL}"
+    f" UNION ALL SELECT {_colunas_iss()} FROM {TABELA_NFSE_ISS} t"
+    f" WHERE NOT EXISTS (SELECT 1 FROM {TABELA_NFSE_NACIONAL} x"
+    "  WHERE x.prestador_cnpj = regexp_replace(t.prestador_cnpj, '\\D', '', 'g') AND x.numero_nfse = t.numero_nfse)"
+    f" UNION ALL SELECT {_colunas(True)} FROM api_prontocardio.contas_pagar_nfse_manuais m"
+    " WHERE m.status = 'ativa'"
+    f" AND NOT EXISTS (SELECT 1 FROM {TABELA_NFSE_NACIONAL} x"
+    "  WHERE (x.prestador_cnpj = m.prestador_cnpj AND x.numero_nfse = m.numero_nfse)"
+    "     OR x.chave_acesso = m.chave_acesso))"
 )
 
 
