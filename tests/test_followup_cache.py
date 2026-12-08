@@ -32,6 +32,8 @@ def pagina(params):
 def isolado(monkeypatch):
     chamadas.clear()
     followup_cache.clear()
+    # Contract tests below exercise the burst window explicitly.
+    monkeypatch.setattr(followup_cache, 'PREWARM_QUIET_SECONDS', 0)
 
     def contar(**params):
         chamadas.append(params)
@@ -156,3 +158,42 @@ def test_requisicoes_simultaneas_calculam_uma_vez():
         thread.join(5)
     assert len(contador) == 1
     assert [r['valor'] for r in resultados] == ['unico'] * 4
+
+
+def test_rajada_de_gravacoes_gera_um_unico_preaquecimento(monkeypatch):
+    monkeypatch.setattr(followup_cache, 'PREWARM_QUIET_SECONDS', 0.3)
+    contador = []
+    followup_cache.cached(PARAMS, carga(contador))
+    for _ in range(5):
+        followup_cache.bump_generation()
+        time.sleep(0.05)
+    assert esperar(lambda: len(contador) == 2)
+    time.sleep(0.5)
+    # One recomputation for the whole burst, already at the last generation.
+    assert len(contador) == 2
+    assert followup_cache.cached(PARAMS, carga(contador))['valor'] == 2
+    assert len(contador) == 2
+
+
+def test_pagina_na_fila_do_preaquecimento_nao_bloqueia_usuario():
+    liberar = threading.Event()
+    contador_a, contador_b = [], []
+
+    def lenta_a(session, session_oracle):
+        contador_a.append(1)
+        if len(contador_a) > 1:
+            liberar.wait(5)
+        return {'valor': 'a'}
+
+    params_a = {**PARAMS, 'offset': 0}
+    params_b = {**PARAMS, 'offset': 10}
+    followup_cache.cached(params_b, carga(contador_b))
+    followup_cache.cached(params_a, lenta_a)  # most recently used: first
+    followup_cache.bump_generation()
+    assert esperar(lambda: len(contador_a) == 2)  # prewarm stuck on A
+    inicio = time.monotonic()
+    pagina_b = followup_cache.cached(params_b, carga(contador_b))
+    # B was only queued: the user computes it at once, not after A.
+    assert time.monotonic() - inicio < 1
+    assert pagina_b['valor'] == 2
+    liberar.set()

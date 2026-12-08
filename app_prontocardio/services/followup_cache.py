@@ -11,6 +11,11 @@ uvicorn process, so one in-memory cache serves every request.
 - Without writes, a page older than FRESH_SECONDS is served at once while a
   background refresh brings external loads (Airflow, imports) in.
 - One computation per page at a time.
+- Writes come in bursts (a batch of recursos/acatos). The background
+  recomputation waits PREWARM_QUIET_SECONDS without new writes, and drops
+  pages whose generation became obsolete meanwhile, so a burst costs one
+  recomputation instead of one per write. A user request still never gets
+  a page older than the last write: it computes it right away if needed.
 """
 
 import logging
@@ -26,6 +31,7 @@ STALE_SECONDS = 1800
 WAIT_SECONDS = 120
 MAX_ENTRIES = 128
 PREWARM_PAGES = 6
+PREWARM_QUIET_SECONDS = 10
 WRITE_METHODS = frozenset({'POST', 'PUT', 'PATCH', 'DELETE'})
 GLOSA_PREFIX = '/app_glosas/'
 # Request objects, not query parameters.
@@ -36,7 +42,7 @@ _cond = threading.Condition()
 _generation = 0
 _entries = {}  # key -> {'gen', 'ts', 'used', 'value', 'loader'}
 _running = {}  # key -> generation being computed
-_prewarm = {'pending': False, 'thread': None}
+_prewarm = {'pending': False, 'thread': None, 'last_bump': 0.0}
 
 
 def invalidates(method, path, status_code):
@@ -148,9 +154,19 @@ def cached(params, loader):
     return value
 
 
+def _wait_quiet():
+    """Caller holds _cond: wait until no write for PREWARM_QUIET_SECONDS."""
+    while True:
+        quiet_for = time.monotonic() - _prewarm['last_bump']
+        if quiet_for >= PREWARM_QUIET_SECONDS:
+            return
+        _cond.wait(PREWARM_QUIET_SECONDS - quiet_for)
+
+
 def _prewarm_worker():
     while True:
         with _cond:
+            _wait_quiet()
             if not _prewarm['pending']:
                 _prewarm['thread'] = None
                 return
@@ -165,10 +181,20 @@ def _prewarm_worker():
                 key=lambda item: item[1]['used'],
                 reverse=True,
             )[:PREWARM_PAGES]
-            for key, _ in recent:
-                _running[key] = gen
         # Sequential on purpose: each page repeats the global preparation.
+        # A page is claimed only when its computation starts, so a user who
+        # asks for a page still queued computes it at once instead of
+        # waiting for the pages ahead of it.
         for key, entry in recent:
+            with _cond:
+                if _generation != gen:
+                    break  # a newer write arrived; the next loop handles it
+                current = _entries.get(key)
+                if key in _running or (
+                    current is not None and current['gen'] >= gen
+                ):
+                    continue
+                _running[key] = gen
             _compute_own_sessions(key, gen, entry['loader'])
 
 
@@ -177,6 +203,8 @@ def bump_generation():
     with _cond:
         _generation += 1
         _prewarm['pending'] = True
+        _prewarm['last_bump'] = time.monotonic()
+        _cond.notify_all()
         if _prewarm['thread'] is None:
             _prewarm['thread'] = threading.Thread(
                 target=_prewarm_worker, daemon=True
