@@ -1,8 +1,9 @@
 # ruff: noqa: E501, PLR0913
 """Contas a Pagar: NFS-e recebidas por oficina (setor) e regras fornecedor->oficina.
 
-- As NFS-e recebidas vêm da DAG ``extracao_nfse_tomador`` (tabela
-  ``api_prontocardio.nfse_xml_tomador``).
+- As NFS-e recebidas vêm da DAG ``extracao_nfse_nacional_recebidas`` (tabela
+  ``api_prontocardio.nfse_nacional_recebidas``, Emissor Nacional) e das notas
+  cadastradas pelo PDF (``FONTE_NFSE_RECEBIDAS``).
 - A oficina de cada nota sai da regra do fornecedor (CNPJ), sugerida pelo
   histórico de ``DBAMV.ENT_SERV``; sem regra possível, a nota fica
   "a classificar" para o financeiro.
@@ -25,7 +26,10 @@ from sqlalchemy.orm import Session
 from app_prontocardio.database import get_session_oracle, get_session_postgres
 from app_prontocardio.models import Usuario
 from app_prontocardio.security import valida_token_usuario_atual
-from app_prontocardio.services.nfse_manuais import FONTE_NFSE_RECEBIDAS
+from app_prontocardio.services.nfse_manuais import (
+    FONTE_NFSE_RECEBIDAS,
+    TABELA_NFSE_NACIONAL,
+)
 from app_prontocardio.services.nfse_setor_escopo import (
     EscopoFila,
     lancadores_por_fornecedor,
@@ -233,12 +237,9 @@ ON CONFLICT (cnpj, cd_multi_empresa) DO UPDATE SET
     nm_fornecedor = COALESCE(api_prontocardio.contas_pagar_regras_oficina.nm_fornecedor, EXCLUDED.nm_fornecedor)
 """)
 
+# Tabela da DAG extracao_nfse_nacional_recebidas (Emissor Nacional).
 SQL_TABELA_NFSE = text(
-    "SELECT to_regclass('api_prontocardio.nfse_xml_tomador') IS NOT NULL AS existe"
-)
-
-SQL_TABELA_SITUACAO = text(
-    "SELECT to_regclass('api_prontocardio.nfse_xml_tomador_situacao') IS NOT NULL AS existe"
+    f"SELECT to_regclass('{TABELA_NFSE_NACIONAL}') IS NOT NULL AS existe"
 )
 
 _SQL_NFSE_RECEBIDAS = """
@@ -246,39 +247,25 @@ SELECT n.prestador_cnpj, n.prestador_razao_social, n.numero_nfse,
        n.codigo_verificacao_nfse, n.data_hora, n.competencia_nfse,
        n.valor_servicos, n.valor_liquido_nfse, n.tomador_cnpj,
        n.tomador_razao_social, n.discriminacao, n.origem_nfse, n.nfse_manual_id,
-       -- O XML só traz o cancelamento se a nota já estava cancelada ao ser baixada.
+       -- Cancelamento/substituição registrados na nota (eventos do Emissor Nacional).
        CASE WHEN coalesce(n.cancelamento_data_hora, '') <> ''
               OR coalesce(n.motivo_cancelamento_nfse, '') <> ''
             THEN 'CANCELADA' END AS situacao_xml,
-       {situacao_portal}
+       -- Situação da nota no Emissor Nacional (NORMAL/CANCELADA/SUBSTITUIDA) e quando foi lida.
+       n.situacao_portal, n.situacao_consultada_em
   FROM {fonte} n
-  {join_situacao}
  WHERE n.data_hora IS NOT NULL
    AND (n.data_hora AT TIME ZONE 'America/Sao_Paulo')::date >= CAST(:desde AS date)
  ORDER BY n.data_hora DESC, n.numero_nfse
 """
 
-# Situação lida na lista de resultados do portal ISS (DAG extracao_nfse_tomador).
-SQL_NFSE_RECEBIDAS = text(_SQL_NFSE_RECEBIDAS.format(
-    fonte=FONTE_NFSE_RECEBIDAS,
-    situacao_portal='s.situacao AS situacao_portal, s.atualizado_em AS situacao_consultada_em',
-    join_situacao="""LEFT JOIN api_prontocardio.nfse_xml_tomador_situacao s
-         ON s.prestador_cnpj = regexp_replace(n.prestador_cnpj, '\\D', '', 'g')
-        AND s.numero_nfse = n.numero_nfse""",
-))
-
-# Enquanto a DAG nova não criar a tabela de situação.
-SQL_NFSE_RECEBIDAS_SEM_SITUACAO = text(_SQL_NFSE_RECEBIDAS.format(
-    fonte=FONTE_NFSE_RECEBIDAS,
-    situacao_portal='NULL AS situacao_portal, NULL AS situacao_consultada_em',
-    join_situacao='',
-))
+SQL_NFSE_RECEBIDAS = text(_SQL_NFSE_RECEBIDAS.format(fonte=FONTE_NFSE_RECEBIDAS))
 
 SITUACAO_NFSE_NORMAL = 'NORMAL'
 
 
 def status_nfse(situacao_xml: str | None, situacao_portal: str | None) -> str | None:
-    """Situação da NFS-e no ISS: o cancelamento no XML vale mais que a lista."""
+    """Situação da NFS-e: o cancelamento registrado na nota vale mais que a situação lida."""
     if situacao_xml:
         return situacao_xml
     return (situacao_portal or '').strip().upper() or None
@@ -545,12 +532,7 @@ def classificar_fornecedor(
 
 
 def _notas_recebidas(session: Session, inicio: date) -> list:
-    sql_notas = (
-        SQL_NFSE_RECEBIDAS
-        if session.execute(SQL_TABELA_SITUACAO).scalar_one()
-        else SQL_NFSE_RECEBIDAS_SEM_SITUACAO
-    )
-    return session.execute(sql_notas, {'desde': inicio.isoformat()}).mappings().all()
+    return session.execute(SQL_NFSE_RECEBIDAS, {'desde': inicio.isoformat()}).mappings().all()
 
 
 def _situacao_na_fila(mv: dict | None, status: str | None, status_regra: str) -> str:
@@ -582,7 +564,7 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
     ``lancada``: já existe ENT_SERV ou CON_PAG no MV para fornecedor+número.
     ``pronta``: pendente com boleto(s) anexado(s) e sem divergência — os
     títulos que o financeiro pode importar.
-    ``cancelada``: cancelada (ou substituída) no ISS e ainda não lançada no MV.
+    ``cancelada``: cancelada (ou substituída) no Emissor Nacional e ainda não lançada no MV.
 
     Quem tem oficina na regra do MV (ou é usuário de setor) vê só as
     oficinas dele (``escopo_da_fila``), com o nome da oficina da regra do

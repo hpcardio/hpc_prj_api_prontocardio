@@ -77,7 +77,7 @@ LANCADAS_MV = [
 
 
 def _sessoes(permitidas=None):
-    postgres = [[True], [True], [NOTA_TI, NOTA_NOVA, NOTA_LANCADA], REGRAS]
+    postgres = [[True], [NOTA_TI, NOTA_NOVA, NOTA_LANCADA], REGRAS]
     if permitidas is not None:
         postgres.append(permitidas)
     return FakeSession(postgres), FakeSession([LANCADAS_MV, [HOSPITAL]])
@@ -121,7 +121,7 @@ def test_gestor_ve_pendentes_a_classificar_e_lancadas():
     # nr_documento '055' no MV casa com a NFS-e '55' (zeros à esquerda).
     assert por_chave['33333333000133-55']['situacao'] == 'lancada'
     assert por_chave['33333333000133-55']['mv']['cd_ent_serv'] == 900
-    assert postgres.executions[2][1] == {'desde': '2026-11-01'}
+    assert postgres.executions[1][1] == {'desde': '2026-11-01'}
 
 
 def test_filtro_padrao_mostra_so_pendentes_agrupadas_por_oficina():
@@ -245,7 +245,7 @@ def test_nota_lancada_sem_regra_nao_entra_no_grupo_a_classificar():
     sem_regra_lancada = {**NOTA_TI, 'prestador_cnpj': '44444444000144', 'numero_nfse': '7'}
     lancadas = LANCADAS_MV + [{'cnpj': '44444444000144', 'nr_documento': '7', 'cd_ent_serv': 1,
                                'cd_con_pag': None, 'origem': 'ENT_SERV'}]
-    postgres = FakeSession([[True], [True], [NOTA_NOVA, sem_regra_lancada], REGRAS])
+    postgres = FakeSession([[True], [NOTA_NOVA, sem_regra_lancada], REGRAS])
     oracle = FakeSession([lancadas, [HOSPITAL]])
 
     resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='todas')
@@ -264,7 +264,7 @@ def test_oficinas_homonimas_de_empresas_diferentes_ficam_separadas():
         {**regra, 'cnpj': '55555555000155', 'cd_multi_empresa': 2, 'cd_oficina': 12},
         {**regra, 'cnpj': '66666666000166', 'cd_multi_empresa': 1, 'cd_oficina': 5},
     ]
-    postgres = FakeSession([[True], [True], [nota_pa, nota_hosp], regras])
+    postgres = FakeSession([[True], [nota_pa, nota_hosp], regras])
     oracle = FakeSession([[], [HOSPITAL, pa]])
 
     resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='todas')
@@ -301,7 +301,7 @@ def _cenario_setores():
         {**REGRAS[0], 'cnpj': '12000000000112', 'cd_multi_empresa': 2, 'cd_oficina': 12,
          'ds_oficina': 'CENTRAL DE RECEBIMENTO FISCAL'},
     ]
-    return (FakeSession([[True], [True], notas, regras]),
+    return (FakeSession([[True], notas, regras]),
             FakeSession([[], [HOSPITAL, PA], OFICINAS_MV]))
 
 
@@ -362,7 +362,7 @@ def test_nota_cancelada_no_portal_sai_de_a_lancar_e_aparece_em_canceladas():
     cancelada = {**NOTA_TI, 'numero_nfse': '388581', 'situacao_portal': 'CANCELADA'}
 
     def sessoes():
-        return (FakeSession([[True], [True], [NOTA_TI, cancelada], REGRAS]),
+        return (FakeSession([[True], [NOTA_TI, cancelada], REGRAS]),
                 FakeSession([[], [HOSPITAL]]))
 
     pendentes = rota.listar_recebidas(_usuario(perfil='ti'), *sessoes(), desde=date(2026, 11, 1))
@@ -377,7 +377,7 @@ def test_nota_cancelada_no_portal_sai_de_a_lancar_e_aparece_em_canceladas():
 
 def test_nota_lancada_continua_lancada_mesmo_cancelada_e_mostra_status():
     lancada_cancelada = {**NOTA_LANCADA, 'situacao_portal': 'CANCELADA'}
-    postgres = FakeSession([[True], [True], [lancada_cancelada], REGRAS])
+    postgres = FakeSession([[True], [lancada_cancelada], REGRAS])
     resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, FakeSession([LANCADAS_MV, [HOSPITAL]]),
                                      situacao='todas')
 
@@ -385,26 +385,27 @@ def test_nota_lancada_continua_lancada_mesmo_cancelada_e_mostra_status():
     assert resposta['itens'][0]['status_nfse'] == 'CANCELADA'
 
 
-def test_sem_tabela_de_situacao_usa_consulta_sem_join():
-    postgres = FakeSession([[True], [False], [{**NOTA_TI, 'situacao_portal': None}], REGRAS])
+def test_nota_sem_situacao_lida_fica_pendente():
+    postgres = FakeSession([[True], [{**NOTA_TI, 'situacao_portal': None}], REGRAS])
     resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, FakeSession([[], [HOSPITAL]]))
 
-    assert 'nfse_xml_tomador_situacao' not in postgres.executions[2][0]
     assert resposta['itens'][0]['status_nfse'] is None
     assert resposta['itens'][0]['situacao'] == 'pendente'
 
 
-def test_join_da_situacao_normaliza_cnpj():
+def test_fila_le_a_situacao_da_propria_fonte():
     sql = str(rota.SQL_NFSE_RECEBIDAS)
-    assert 'LEFT JOIN api_prontocardio.nfse_xml_tomador_situacao s' in sql
-    assert "regexp_replace(n.prestador_cnpj, '\\D', '', 'g')" in sql
+    assert 'LEFT JOIN api_prontocardio.nfse_xml_tomador_situacao' not in sql
+    assert 'api_prontocardio.nfse_nacional_recebidas' in sql
+    assert 'n.situacao_portal, n.situacao_consultada_em' in sql
+    assert "to_regclass('api_prontocardio.nfse_nacional_recebidas')" in str(rota.SQL_TABELA_NFSE)
 
 
 # ------------------------------------------------ usuário com oficina na regra do MV
 
 def _sessoes_setor(oficinas_mv=(2,), regra=(), historico=(), perfil_gestor=False):
     """Fila de um usuário com login MV RH000938 e oficinas da regra do MV."""
-    postgres = [[True], [True], [NOTA_TI, NOTA_NOVA, NOTA_LANCADA], REGRAS]
+    postgres = [[True], [NOTA_TI, NOTA_NOVA, NOTA_LANCADA], REGRAS]
     if not perfil_gestor:
         postgres.append([])                      # oficinas concedidas no Receita Certa
     postgres.append(['RH000938'])                # login MV vinculado

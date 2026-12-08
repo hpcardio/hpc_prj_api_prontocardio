@@ -182,7 +182,8 @@ async def ler_pdf_nfse(usuario: AcessoFila, session: SessionPostgres, oracle: Se
     if dados.get('prestador_cnpj') and dados.get('numero_nfse'):
         existente = session.execute(SQL_JA_EXISTE, {'cnpj': dados['prestador_cnpj'], 'numero': dados['numero_nfse']}).scalar_one_or_none()
         if existente:
-            leitura.avisos.append('Esta NFS-e já está na fila' + (' (veio do ISS Fortaleza).' if existente == 'iss' else ' (cadastrada por PDF).'))
+            origem = {'nacional': ' (veio do Emissor Nacional).', 'iss': ' (veio do ISS Fortaleza).'}
+            leitura.avisos.append('Esta NFS-e já está na fila' + origem.get(existente, ' (cadastrada por PDF).'))
     _garantir_tabela(session)
     novo_id = session.execute(SQL_INSERIR_RASCUNHO, {
         'origem': 'danfse' if leitura.reconhecido else 'manual',

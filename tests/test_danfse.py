@@ -127,7 +127,9 @@ def test_validacao_recusa(troca, trecho):
     assert any(trecho in e for e in validar({**BASE, **troca}, cnpjs_do_grupo=GRUPO, cnpj_valido=cnpj_valido))
 
 
-def test_fonte_une_iss_e_cadastradas_por_pdf():
-    assert 'FROM api_prontocardio.nfse_xml_tomador UNION ALL' in FONTE_NFSE_RECEBIDAS
-    assert "contas_pagar_nfse_manuais WHERE status = 'ativa'" in FONTE_NFSE_RECEBIDAS
+def test_fonte_une_emissor_nacional_iss_complementar_e_cadastradas_por_pdf():
+    assert 'FROM api_prontocardio.nfse_nacional_recebidas UNION ALL' in FONTE_NFSE_RECEBIDAS
+    assert 'FROM api_prontocardio.nfse_xml_tomador t WHERE NOT EXISTS' in FONTE_NFSE_RECEBIDAS
+    assert "contas_pagar_nfse_manuais m WHERE m.status = 'ativa'" in FONTE_NFSE_RECEBIDAS
     assert "NULL::text AS xml_documento" in FONTE_NFSE_RECEBIDAS
+    assert "'nacional'::text AS origem_nfse" in FONTE_NFSE_RECEBIDAS

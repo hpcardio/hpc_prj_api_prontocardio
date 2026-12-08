@@ -25,7 +25,6 @@ from app_prontocardio.routers.contas_pagar_nfse import (
     FUSO_HOSPITAL,
     MESES_HISTORICO_SETOR,
     SQL_LANCAMENTOS_ENT_SERV_DO_FORNECEDOR,
-    SQL_TABELA_SITUACAO,
     AcessoFila,
     SessionOracle,
     SessionPostgres,
@@ -50,7 +49,9 @@ from app_prontocardio.services.dias_uteis import prazo_minimo
 from app_prontocardio.services.nfse_manuais import (
     CAMPOS_NFSE,
     FONTE_NFSE_RECEBIDAS,
+    TABELA_NFSE_NACIONAL,
 )
+from app_prontocardio.services.nfse_nacional_pdf import gerar_pdf_nfse_nacional
 from app_prontocardio.services.nfse_pdf_fortaleza import (
     PdfIndisponivel,
     baixar_pdf_oficial,
@@ -88,30 +89,22 @@ SELECT prestador_cnpj, prestador_razao_social, numero_nfse, valor_servicos,
  LIMIT 1
 """)
 
-SQL_SITUACAO_XML = text(f"""
+SQL_SITUACAO = text(f"""
 SELECT CASE WHEN coalesce(cancelamento_data_hora, '') <> ''
               OR coalesce(motivo_cancelamento_nfse, '') <> ''
-            THEN 'CANCELADA' END
+            THEN 'CANCELADA' END AS situacao_xml,
+       situacao_portal
   FROM {FONTE_NFSE_RECEBIDAS} n
  WHERE prestador_cnpj = :cnpj AND numero_nfse = :numero
  ORDER BY data_hora DESC NULLS LAST
  LIMIT 1
 """)
 
-SQL_SITUACAO_PORTAL = text("""
-SELECT situacao FROM api_prontocardio.nfse_xml_tomador_situacao
- WHERE prestador_cnpj = :cnpj AND numero_nfse = :numero
-""")
-
 
 def status_da_nota(session, cnpj: str, numero: str) -> str | None:
-    chave = {'cnpj': cnpj, 'numero': numero}
-    portal = (
-        session.execute(SQL_SITUACAO_PORTAL, chave).scalar_one_or_none()
-        if session.execute(SQL_TABELA_SITUACAO).scalar_one()
-        else None
-    )
-    return status_nfse(session.execute(SQL_SITUACAO_XML, chave).scalar_one_or_none(), portal)
+    """Situação no Emissor Nacional (o cancelamento registrado na nota vale mais)."""
+    linha = session.execute(SQL_SITUACAO, {'cnpj': cnpj, 'numero': numero}).mappings().first()
+    return status_nfse(linha['situacao_xml'], linha['situacao_portal']) if linha else None
 
 
 # Observação do setor ao enviar a NFS-e ao financeiro.
@@ -372,7 +365,7 @@ def _nfse_completa(session, oracle, usuario, cnpj: str, numero: str) -> dict:
 
 @router.get('/recebidas/{cnpj}/{numero}/nfse')
 def ver_nfse(cnpj: str, numero: str, usuario: AcessoFila, session: SessionPostgres, oracle: SessionOracle):
-    """Dados da NFS-e como vieram no XML do ISS Fortaleza (para o espelho da nota)."""
+    """Dados da NFS-e lidos no Emissor Nacional (ou no PDF cadastrado), para o espelho da nota."""
     nota = _nfse_completa(session, oracle, usuario, cnpj, numero)
     try:
         extras = json.loads(nota.pop('xml_campos') or '{}')
@@ -383,7 +376,7 @@ def ver_nfse(cnpj: str, numero: str, usuario: AcessoFila, session: SessionPostgr
     return {
         **nota,
         'data_emissao': data_hora.astimezone(FUSO_HOSPITAL).replace(tzinfo=None) if data_hora else None,
-        'chave_acesso': extras.get('nfse_infnfse_chaveacesso'),
+        'chave_acesso': extras.get('nfse_infnfse_chaveacesso') or nota.get('chave_acesso'),
         'rps_numero': extras.get('nfse_infnfse_identificacaorps_numero'),
         'rps_serie': extras.get('nfse_infnfse_identificacaorps_serie'),
         'optante_simples': extras.get('nfse_infnfse_optantesimplesnacional'),
@@ -392,6 +385,7 @@ def ver_nfse(cnpj: str, numero: str, usuario: AcessoFila, session: SessionPostgr
     }
 
 
+# Cópia do DANFSe baixado do ISS Fortaleza (notas só do ISS e NFS-e emitidas em contas_receber_vinculos).
 DDL_NFSE_PDF = """
 CREATE TABLE IF NOT EXISTS api_prontocardio.contas_pagar_nfse_pdf (
     prestador_cnpj varchar(14) NOT NULL,
@@ -409,11 +403,20 @@ ON CONFLICT (prestador_cnpj, numero_nfse) DO UPDATE
    SET arquivo = EXCLUDED.arquivo, sha256 = EXCLUDED.sha256, baixado_em = now()
 """).bindparams(bindparam('arquivo'))
 
-SQL_PDF_MANUAL = text('SELECT arquivo FROM api_prontocardio.contas_pagar_nfse_manuais WHERE id = :id')
-
 SQL_PDF_GUARDADO = text("""
 SELECT arquivo, baixado_em FROM api_prontocardio.contas_pagar_nfse_pdf
  WHERE prestador_cnpj = :cnpj AND numero_nfse = :numero
+""")
+
+SQL_PDF_MANUAL = text('SELECT arquivo FROM api_prontocardio.contas_pagar_nfse_manuais WHERE id = :id')
+
+SQL_NFSE_NACIONAL = text(f"""
+SELECT chave_acesso, numero_nfse, situacao_nfse, prestador_cnpj, prestador_razao_social,
+       tomador_cnpj, tomador_razao_social, abas, extraido_em
+  FROM {TABELA_NFSE_NACIONAL}
+ WHERE prestador_cnpj = :cnpj AND numero_nfse = :numero
+ ORDER BY data_hora DESC NULLS LAST
+ LIMIT 1
 """)
 
 
@@ -426,14 +429,27 @@ def _resposta_pdf(conteudo: bytes, cnpj: str, numero: str, origem: str) -> Respo
 
 @router.get('/recebidas/{cnpj}/{numero}/nfse/pdf')
 def baixar_pdf_nfse(cnpj: str, numero: str, usuario: AcessoFila, session: SessionPostgres, oracle: SessionOracle):
-    """PDF oficial (DANFSe) da NFS-e, baixado do ISS Fortaleza; se o portal falhar, a última cópia guardada."""
+    """PDF da NFS-e conforme a origem da nota na fila.
+
+    - ``nacional``: gerado com os dados do Emissor Nacional. O DANFSe do portal
+      só sai com captcha; o PDF é montado com o que a tela "Visualizar" mostra
+      (abas NFS-e, Pessoas, Serviço e Outros Tributos).
+    - ``pdf``: o arquivo enviado no cadastro.
+    - ``iss`` (nota que só existe no ISS Fortaleza): DANFSe baixado do ISS; se o
+      portal falhar, a última cópia guardada.
+    """
     nota = _nfse_completa(session, oracle, usuario, cnpj, numero)
     cnpj = somente_digitos(cnpj)
     chave = {'cnpj': cnpj, 'numero': numero}
     if nota.get('origem_nfse') == 'pdf':
-        # NFS-e de outro município: o PDF é o que o usuário enviou no cadastro.
+        # NFS-e cadastrada pelo PDF: o arquivo é o que o usuário enviou no cadastro.
         arquivo = session.execute(SQL_PDF_MANUAL, {'id': nota['nfse_manual_id']}).scalar_one()
         return _resposta_pdf(bytes(arquivo), cnpj, numero, 'cadastro')
+    if nota.get('origem_nfse') == 'nacional':
+        nacional = session.execute(SQL_NFSE_NACIONAL, chave).mappings().first()
+        if nacional is None:
+            raise HTTPException(HTTPStatus.NOT_FOUND, 'Os dados desta NFS-e no Emissor Nacional não foram encontrados.')
+        return _resposta_pdf(gerar_pdf_nfse_nacional(dict(nacional)), cnpj, numero, 'nacional')
     session.execute(text(DDL_NFSE_PDF))
     session.commit()
     try:
@@ -453,7 +469,11 @@ def baixar_pdf_nfse(cnpj: str, numero: str, usuario: AcessoFila, session: Sessio
 def baixar_xml_nfse(cnpj: str, numero: str, usuario: AcessoFila, session: SessionPostgres, oracle: SessionOracle):
     nota = _nfse_completa(session, oracle, usuario, cnpj, numero)
     if not nota.get('xml_documento'):
-        raise HTTPException(HTTPStatus.NOT_FOUND, 'O XML desta NFS-e não foi guardado.')
+        mensagem = (
+            'O XML desta NFS-e não está disponível: no Emissor Nacional o download exige captcha. Use o PDF.'
+            if nota.get('origem_nfse') == 'nacional' else 'O XML desta NFS-e não foi guardado.'
+        )
+        raise HTTPException(HTTPStatus.NOT_FOUND, mensagem)
     nome = f'nfse-{somente_digitos(cnpj)}-{re.sub(r"[^0-9A-Za-z]", "", numero)}.xml'
     return Response(
         nota['xml_documento'].encode('utf-8'),
