@@ -448,6 +448,33 @@ def test_gestor_com_oficina_na_regra_ve_so_a_oficina_dele():
     assert resposta['itens'] == []
 
 
+def test_gestor_com_oficina_na_regra_ve_todas_sem_setor_no_filtro():
+    postgres, oracle = _sessoes_setor(oficinas_mv=(9,), perfil_gestor=True)
+    resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='a_classificar')
+
+    assert [i['chave'] for i in resposta['itens']] == ['22222222000122-9']
+    item = resposta['itens'][0]
+    assert item['situacao'] == 'a_classificar'
+    assert item['cd_oficina'] is None
+    assert 'sem entradas' in item['motivo']
+
+
+def test_gestor_com_oficina_na_regra_nao_recebe_sem_setor_nas_outras_filas():
+    postgres, oracle = _sessoes_setor(oficinas_mv=(9,), perfil_gestor=True)
+    resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='pendente')
+
+    assert resposta['itens'] == []
+
+
+def test_setor_sem_tela_de_regras_nao_ve_sem_setor_de_outras_oficinas():
+    postgres, oracle = _sessoes_setor(oficinas_mv=(9,))
+    resposta = rota.listar_recebidas(
+        _usuario(telas=[rota.TELA_SETOR]), postgres, oracle, situacao='a_classificar'
+    )
+
+    assert resposta['itens'] == []
+
+
 def test_gestor_sem_oficina_na_regra_ve_tudo():
     assert rota.escopo_da_fila(FakeSession([[None]]), FakeSession([]), _usuario(perfil='ti')) is None
 
