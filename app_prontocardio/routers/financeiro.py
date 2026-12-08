@@ -79,7 +79,12 @@ from app_prontocardio.schema import (
     RemessasFaturamentoList,
 )
 from app_prontocardio.security import valida_token_usuario_atual
-from app_prontocardio.services import associacao_maida, followup_cache
+from app_prontocardio.services import (
+    associacao_maida,
+    followup_cache,
+    medicao,
+    oracle_cache,
+)
 from app_prontocardio.services.importacao_glosas_ipm import (
     indexar_itens_oracle,
     normalizar_carteira,
@@ -9910,19 +9915,48 @@ def consultar_follow_up_glosas(  # noqa: PLR0912, PLR0913, PLR0915
 @wraps(consultar_follow_up_glosas)
 def listar_follow_up_glosas(**params):
     """Listing pages come from the generation cache; details stay live."""
+    contexto_medicao = _contexto_medicao_follow_up(params)
     if params.get('incluir_detalhes', True):
-        return consultar_follow_up_glosas(**params)
+        with medicao.medir('followup_detalhe', **contexto_medicao):
+            return consultar_follow_up_glosas(**params)
 
     def carregar(session, session_oracle):
-        resultado = consultar_follow_up_glosas(
-            **{**params, 'session': session, 'session_oracle': session_oracle}
-        )
-        # Plain JSON data: nothing bound to a database session.
-        return FollowUpGlosasList.model_validate(resultado).model_dump(
-            mode='json'
-        )
+        # MV reads repeat on every recomputation and filter combination;
+        # identical reads reuse a short cache (Postgres stays live).
+        sessao_mv = oracle_cache.com_cache(session_oracle)
+        with medicao.medir('followup_resumo', **contexto_medicao):
+            resultado = consultar_follow_up_glosas(
+                **{**params, 'session': session, 'session_oracle': sessao_mv}
+            )
+            # Plain JSON data: nothing bound to a database session.
+            return FollowUpGlosasList.model_validate(resultado).model_dump(
+                mode='json'
+            )
 
     return followup_cache.cached(params, carregar)
+
+
+def _contexto_medicao_follow_up(params: dict) -> dict:
+    """Only filter names and paging: typed values may name patients."""
+    ignorados = {
+        'usuario_atual',
+        'session',
+        'session_oracle',
+        'limit',
+        'offset',
+    }
+    filtros = sorted(
+        nome
+        for nome, valor in params.items()
+        if nome not in ignorados
+        and valor not in (None, '', False)
+        and not isinstance(valor, bool)
+    )
+    return {
+        'filtros': ','.join(filtros) or '-',
+        'limit': params.get('limit'),
+        'offset': params.get('offset'),
+    }
 
 
 def _chave_processo_recurso(numero_processo: str | None) -> str:

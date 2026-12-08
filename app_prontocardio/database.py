@@ -5,6 +5,7 @@ from alembic.config import Config
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import Session
 
+from app_prontocardio.services import medicao
 from app_prontocardio.services.payables_mv import bound_connect_timeout
 from app_prontocardio.settings import Settings
 
@@ -71,6 +72,11 @@ postgres_engine = (
     if settings.DATABASE_URL
     else None
 )
+
+
+medicao.instrumentar_engine(oracle_engine, 'oracle')
+medicao.instrumentar_engine(oracle_readonly_engine, 'oracle')
+medicao.instrumentar_engine(postgres_engine, 'postgres')
 
 
 def ensure_postgres_schema() -> None:

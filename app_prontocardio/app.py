@@ -1,3 +1,4 @@
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -68,7 +69,7 @@ from app_prontocardio.security import (
     usuario_token_somente_leitura,
     valida_acesso_painel_leitos_medicos,
 )
-from app_prontocardio.services import followup_cache
+from app_prontocardio.services import followup_cache, medicao
 from app_prontocardio.settings import Settings
 from evolucao_sadt_backend.app import app as evolucao_sadt_app
 
@@ -136,6 +137,19 @@ async def invalidar_cache_follow_up(request: Request, call_next):
         request.method, request.url.path, response.status_code
     ):
         followup_cache.bump_generation()
+    return response
+
+
+@app.middleware('http')
+async def medir_requisicao(request: Request, call_next):
+    inicio = time.perf_counter()
+    response = await call_next(request)
+    medicao.registrar_requisicao(
+        request.method,
+        request.url.path,
+        response.status_code,
+        (time.perf_counter() - inicio) * 1000,
+    )
     return response
 
 
