@@ -1,9 +1,13 @@
 import logging
 
 import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError
 
 from app_prontocardio.routers import financeiro
 from app_prontocardio.services import medicao
+
+TAMANHO_DIGITAL = 10
 
 
 def test_requisicao_rapida_nao_e_registrada(caplog):
@@ -52,3 +56,67 @@ def test_contexto_do_follow_up_nao_expoe_valores_digitados():
         'offset': 0,
     }
     assert 'PACIENTE' not in str(contexto)
+
+
+def _engine_sqlite():
+    engine = create_engine('sqlite://')
+    medicao.instrumentar_engine(engine, 'postgres')
+    return engine
+
+
+def test_query_lenta_registra_comando_sem_valores(caplog, monkeypatch):
+    monkeypatch.setattr(medicao, 'LIMITE_QUERY_LENTA_MS', 0)
+    engine = _engine_sqlite()
+    medicao.logger.propagate = True
+    try:
+        with (
+            caplog.at_level(logging.INFO, logger=medicao.logger.name),
+            engine.connect() as conexao,
+            medicao.medir('followup_resumo'),
+        ):
+            conexao.execute(
+                text('SELECT   :nome   AS nome'), {'nome': 'PACIENTE TESTE'}
+            ).all()
+    finally:
+        medicao.logger.propagate = False
+    linhas = [
+        r.getMessage()
+        for r in caplog.records
+        if 'query_lenta' in r.getMessage()
+    ]
+    assert len(linhas) == 1
+    assert 'engine=postgres' in linhas[0]
+    assert 'rotulo=followup_resumo' in linhas[0]
+    assert 'sql=SELECT ? AS nome' in linhas[0]
+    assert 'PACIENTE' not in linhas[0]
+
+
+def test_query_rapida_nao_e_registrada_e_erro_libera_marcador(
+    caplog, monkeypatch
+):
+    engine = _engine_sqlite()
+    medicao.logger.propagate = True
+    try:
+        with (
+            caplog.at_level(logging.INFO, logger=medicao.logger.name),
+            engine.connect() as conexao,
+        ):
+            with pytest.raises(OperationalError):
+                conexao.execute(text('SELECT * FROM tabela_inexistente'))
+            assert not conexao.info.get('_medicao_inicio')
+            conexao.execute(text('SELECT 1')).all()
+    finally:
+        medicao.logger.propagate = False
+    assert not [r for r in caplog.records if 'query_lenta' in r.getMessage()]
+
+
+def test_sql_longo_e_truncado_com_digital_estavel():
+    sql = 'SELECT ' + ', '.join(f'c{i}' for i in range(500)) + ' FROM t'
+    compacto, digital = medicao.resumir_sql(sql)
+    assert compacto.endswith('...')
+    assert len(compacto) == medicao.MAX_SQL_LOG + 3
+    assert (
+        medicao.resumir_sql('SELECT  1\n')[1]
+        == medicao.resumir_sql('SELECT 1')[1]
+    )
+    assert len(digital) == TAMANHO_DIGITAL
