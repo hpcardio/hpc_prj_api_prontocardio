@@ -568,7 +568,7 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
 
     Quem tem oficina na regra do MV (ou é usuário de setor) vê só as
     oficinas dele (``escopo_da_fila``), com o nome da oficina da regra do
-    usuário, e também o histórico de NFS lançadas no MV nos últimos 24 meses
+    usuário (no filtro ``a_classificar`` o gestor vê todas as notas sem setor), e também o histórico de NFS lançadas no MV nos últimos 24 meses
     (``origem_nfse='mv'``), com quem lançou.
     """
     if not session.execute(SQL_TABELA_NFSE).scalar_one():
@@ -582,6 +582,9 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
     notas = _notas_recebidas(session, inicio)
     regras = _regras(session)
     escopo = escopo_da_fila(session, oracle, usuario)
+    # No filtro "Sem setor" quem pode classificar vê todas as notas sem
+    # oficina, mesmo tendo oficina na regra do MV (que limita as outras filas).
+    ver_sem_setor = situacao == 'a_classificar' and _gestor(usuario)
 
     cnpjs = [somente_digitos(n['prestador_cnpj']) for n in notas if n['prestador_cnpj']]
     lancadas = _lancadas_mv(oracle, cnpjs) if cnpjs else {}
@@ -630,11 +633,13 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
 
         oficina_nota = regra['cd_oficina'] if regra and status_regra == STATUS_DEFINIDA else None
         if escopo is not None:
-            oficina_nota = escopo.oficina_do_fornecedor(oficina_nota, lancadores.get(cnpj, ()))
-            if oficina_nota is None:
-                continue
-            if situacao_nota == 'a_classificar':
-                situacao_nota = 'pendente'
+            oficina_escopo = escopo.oficina_do_fornecedor(oficina_nota, lancadores.get(cnpj, ()))
+            if oficina_escopo is not None:
+                oficina_nota = oficina_escopo
+                if situacao_nota == 'a_classificar':
+                    situacao_nota = 'pendente'
+            elif not (ver_sem_setor and situacao_nota == 'a_classificar'):
+                continue  # de outra oficina; as sem setor só no filtro "Sem setor"
         if mv is not None:
             mv = {**mv, **_info_lancamento(
                 lancamento_do_documento.get((cnpj, _chave_documento(nota['numero_nfse'])))
