@@ -308,19 +308,40 @@ HAVING SUM(saldo) > 0 OR :incluir_pagos = 1
 """)
 
 
+# Pagamentos do MV listados por parcela (ver LISTAGG em ORACLE_TITULOS_QUERY).
+LIMITE_PAGAMENTOS_MV = 100
+
 ORACLE_TITULOS_QUERY = text(f"""
 WITH {ACORDOS_CTE},
 pagamentos_distintos AS (
-    SELECT codigo_parcela_pk,
-           codigo_pagamento_pk,
-           MAX(NVL(valor_pago, 0)) AS valor_pago
-      FROM dbamv.HPC_V_CONTAS_A_PAGAR
-     WHERE codigo_pagamento_pk IS NOT NULL
-       AND data_de_estorno IS NULL
-     GROUP BY codigo_parcela_pk, codigo_pagamento_pk
+    SELECT v.codigo_parcela_pk,
+           v.codigo_pagamento_pk,
+           MAX(NVL(v.valor_pago, 0)) AS valor_pago,
+           -- Data de cada pagamento. A DATA_DE_PAGAMENTO da view é
+           -- NVL(ITCON_PAG.DT_QUITACAO, PAGCON_PAG.DT_PAGAMENTO): numa parcela
+           -- quitada em vários dias, todos os pagamentos ficam com a data
+           -- da quitação.
+           MAX(pc.dt_pagamento) AS data_pagamento,
+           ROW_NUMBER() OVER (
+               PARTITION BY v.codigo_parcela_pk
+               ORDER BY MAX(pc.dt_pagamento), v.codigo_pagamento_pk
+           ) AS ordem
+      FROM dbamv.HPC_V_CONTAS_A_PAGAR v
+      LEFT JOIN dbamv.PAGCON_PAG pc ON pc.cd_pagcon_pag = v.codigo_pagamento_pk
+     WHERE v.codigo_pagamento_pk IS NOT NULL
+       AND v.data_de_estorno IS NULL
+     GROUP BY v.codigo_parcela_pk, v.codigo_pagamento_pk
 ),
 pagamentos AS (
-    SELECT codigo_parcela_pk, SUM(valor_pago) AS valor_pago
+    SELECT codigo_parcela_pk, SUM(valor_pago) AS valor_pago,
+           -- "AAAA-MM-DD=valor;..." em ordem de data. Limite por parcela
+           -- para caber nos 4000 bytes do LISTAGG (Oracle 12.1).
+           LISTAGG(
+               CASE WHEN ordem <= {LIMITE_PAGAMENTOS_MV}
+                    THEN TO_CHAR(data_pagamento, 'YYYY-MM-DD') || '='
+                         || TO_CHAR(valor_pago, 'FM999999999990.00')
+               END, ';'
+           ) WITHIN GROUP (ORDER BY ordem) AS pagamentos_mv
       FROM pagamentos_distintos
      GROUP BY codigo_parcela_pk
 ),
@@ -351,9 +372,13 @@ parcelas AS (
                     THEN v.data_de_pagamento END) AS data_pagamento_mv,
            MAX(a.vencimento_original) AS vencimento_original,
            MAX(a.data_acordo) AS data_acordo,
-           MAX(a.parcela_nova) AS acordo_parcela_nova
+           MAX(a.parcela_nova) AS acordo_parcela_nova,
+           MAX(cp.cd_multi_empresa) AS cd_multi_empresa,
+           MAX(me.ds_multi_empresa) AS empresa
      FROM dbamv.HPC_V_CONTAS_A_PAGAR v
      LEFT JOIN acordos a ON a.cd_itcon_pag = v.codigo_parcela_pk
+     LEFT JOIN dbamv.CON_PAG cp ON cp.cd_con_pag = v.codigo_do_contas_a_pagar
+     LEFT JOIN dbamv.MULTI_EMPRESAS me ON me.cd_multi_empresa = cp.cd_multi_empresa
      WHERE v.codigo_do_fornecedor IN :codigos_fornecedor
         OR ({REFERENCIA_SEM_CADASTRO_SQL}) IN :referencias_sem_cadastro
      GROUP BY v.codigo_do_fornecedor, v.codigo_parcela_pk,
@@ -378,7 +403,10 @@ SELECT p.codigo_fornecedor,
        p.tipo_quitacao,
        p.classificacao,
        NVL(pg.valor_pago, 0) AS valor_honrado_oracle,
+       pg.pagamentos_mv,
        p.data_pagamento_mv,
+       p.cd_multi_empresa,
+       p.empresa,
        p.vencimento_original,
        p.data_acordo,
        p.acordo_parcela_nova
@@ -438,6 +466,20 @@ def _serializar_decimal(value: Decimal) -> str:
 
 def _normalizar_data(value):
     return value.date() if isinstance(value, datetime) else value
+
+
+def _pagamentos_mv(valor: str | None) -> list[dict]:
+    """Pagamentos do MV da parcela: [{'data': 'AAAA-MM-DD' ou None, 'valor': '0.00'}]."""
+    pagamentos = []
+    for item in (valor or '').split(';'):
+        data, separador, quantia = item.partition('=')
+        if not separador:
+            continue
+        pagamentos.append({
+            'data': data or None,
+            'valor': _serializar_decimal(_decimal(quantia)),
+        })
+    return pagamentos
 
 
 def _consultar_oracle(
@@ -597,6 +639,11 @@ def _consultar_titulos_oracle(
             'tipo_quitacao': row['tipo_quitacao'],
             'classificacao': row.get('classificacao'),
             'valor_honrado_oracle': _decimal(row['valor_honrado_oracle']),
+            'pagamentos_mv': _pagamentos_mv(row.get('pagamentos_mv')),
+            'cd_multi_empresa': int(row['cd_multi_empresa'])
+            if row.get('cd_multi_empresa') is not None
+            else None,
+            'empresa': row.get('empresa'),
             # Acordo: vencimento original (já vencido) e data em que o
             # vencimento foi alterado no MV.
             'data_vencimento_original': _normalizar_data(

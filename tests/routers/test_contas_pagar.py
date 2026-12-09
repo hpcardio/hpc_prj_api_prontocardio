@@ -563,6 +563,52 @@ def test_consulta_oracle_traz_campos_da_planilha_do_mv():
     assert sem['valor_desconto'] is None
     assert sem['valor_acrescimo'] is None
     assert sem['data_pagamento_mv'] is None
+    assert sem['pagamentos_mv'] == []
+    assert sem['empresa'] is None
+    assert sem['cd_multi_empresa'] is None
+
+
+def test_titulo_traz_cada_pagamento_do_mv_e_a_empresa():
+    # Parcela quitada em dois dias: a view repete a data da quitação, os
+    # pagamentos vêm com a data de cada um (PAGCON_PAG.DT_PAGAMENTO).
+    oracle = FakeSession([[{
+        'codigo_fornecedor': 10, 'nome_fornecedor': 'Fornecedor',
+        'codigo_parcela_pk': 99, 'codigo_contas_pagar': 88,
+        'numero_documento': '1/2026', 'descricao_conta': 'Folha',
+        'numero_parcela': 1, 'data_lancamento': None,
+        'data_emissao': None, 'valor_duplicata': Decimal('1000'),
+        'data_vencimento': datetime(2026, 12, 1),
+        'tipo_quitacao': 'quitado',
+        'valor_honrado_oracle': Decimal('1000'),
+        'data_pagamento_mv': datetime(2026, 12, 2),
+        'pagamentos_mv': '2026-12-01=937.50;2026-12-02=62.5;=0',
+        'cd_multi_empresa': 2, 'empresa': 'PRONTO ATENDIMENTO',
+    }]])
+
+    (titulo,) = contas_pagar._consultar_titulos_oracle(oracle, [10])
+
+    assert titulo['pagamentos_mv'] == [
+        {'data': '2026-12-01', 'valor': '937.50'},
+        {'data': '2026-12-02', 'valor': '62.50'},
+        {'data': None, 'valor': '0.00'},
+    ]
+    assert titulo['cd_multi_empresa'] == 2
+    assert titulo['empresa'] == 'PRONTO ATENDIMENTO'
+
+
+def test_consulta_de_titulos_le_a_data_de_cada_pagamento():
+    sql = contas_pagar.ORACLE_TITULOS_QUERY.text
+    assert 'MAX(pc.dt_pagamento) AS data_pagamento' in sql
+    assert (
+        'LEFT JOIN dbamv.PAGCON_PAG pc '
+        'ON pc.cd_pagcon_pag = v.codigo_pagamento_pk'
+    ) in sql
+    assert 'AS pagamentos_mv' in sql
+    assert 'MAX(me.ds_multi_empresa) AS empresa' in sql
+    # Exportação completa (sem filtro de fornecedor): mesmos campos.
+    todos = contas_pagar.ORACLE_TITULOS_TODOS_QUERY.text
+    assert 'pg.pagamentos_mv' in todos
+    assert 'LEFT JOIN dbamv.CON_PAG cp' in todos
 
 
 def test_titulo_quitado_vem_sem_saldo_e_depois_dos_abertos(monkeypatch):
