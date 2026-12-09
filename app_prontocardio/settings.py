@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     MV_PROXY_PASSWORD: str | None = None
     # Desliga a importação de NFS-e no Contas a Pagar do MV.
     CP_IMPORTACAO_MV_HABILITADA: bool = True
+    # Baixa por débito em conta no MV (O_PAG). Nasce desligada: a simulação
+    # funciona; a gravação só depois de conferida em produção.
+    CP_BAIXA_MV_HABILITADA: bool = False
     CORS_ALLOWED_ORIGINS: str = ''
     SMTP_HOST: str | None = None
     SMTP_PORT: int = 587

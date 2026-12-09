@@ -3,7 +3,8 @@
 
 - GET  /financeiro/conferencia: todas as NFS-e que chegaram ao financeiro
   (com boleto ou já importadas), com boletos, prazo de 3 dias úteis,
-  justificativas e o registro da importação.
+  justificativas, o registro da importação e, para as importadas, se as
+  parcelas já foram quitadas no MV (etapa "Paga").
 - GET  /recebidas/{cnpj}/{numero}/importacao/desfazer: o que seria removido
   do MV e o que impede (só leitura).
 - POST /recebidas/{cnpj}/{numero}/importacao/desfazer: remove título,
@@ -24,6 +25,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from app_prontocardio.routers import contas_pagar_boletos as boletos_rota
+from app_prontocardio.routers.contas_pagar_baixas import situacao_dos_titulos
 from app_prontocardio.routers.contas_pagar_nfse import (
     AcessoFila,
     SessionOracle,
@@ -48,7 +50,7 @@ router = APIRouter(
 )
 logger = logging.getLogger(__name__)
 
-ETAPAS = ('a_importar', 'pendencia', 'importada', 'lancada_mv', 'cancelada')
+ETAPAS = ('a_importar', 'pendencia', 'importada', 'paga', 'lancada_mv', 'cancelada')
 
 SQL_BOLETOS_DAS_NOTAS_DETALHE = text("""
 SELECT b.id, b.prestador_cnpj, b.numero_nfse, b.banco, b.valor, b.vencimento, b.linha_digitavel,
@@ -90,9 +92,13 @@ def _acesso_financeiro(usuario) -> None:
         raise HTTPException(HTTPStatus.FORBIDDEN, 'Só o financeiro acessa a conferência.')
 
 
-def _etapa(item: dict, registro: dict | None) -> str:
+def _quitada(pagamento: dict | None) -> bool:
+    return bool(pagamento and pagamento['parcelas'] and pagamento['quitadas'] == pagamento['parcelas'])
+
+
+def _etapa(item: dict, registro: dict | None, pagamento: dict | None = None) -> str:
     if registro and registro['status'] == 'importada':
-        return 'importada'
+        return 'paga' if _quitada(pagamento) else 'importada'
     if item['situacao'] == 'lancada':
         return 'lancada_mv'
     if nfse_cancelada(item.get('status_nfse')) or item['situacao'] == 'cancelada':
@@ -120,7 +126,7 @@ def conferencia_financeiro(
     usuario: AcessoFila,
     session: SessionPostgres,
     oracle: SessionOracle,
-    etapa: Literal['todas', 'a_importar', 'pendencia', 'importada', 'lancada_mv', 'cancelada'] = 'todas',
+    etapa: Literal['todas', 'a_importar', 'pendencia', 'importada', 'paga', 'lancada_mv', 'cancelada'] = 'todas',
     desde: Annotated[date | None, Query()] = None,
     cd_multi_empresa: int | None = None,
 ):
@@ -139,6 +145,8 @@ def conferencia_financeiro(
         if session.execute(boletos_rota.SQL_TABELA_IMPORTACOES).scalar_one():
             for r in session.execute(SQL_REGISTROS_DAS_NOTAS, {'cnpjs': cnpjs}).mappings():
                 registros[(r['prestador_cnpj'], r['numero_nfse'])] = dict(r)
+    pagamentos = situacao_dos_titulos(oracle, sorted({
+        int(r['cd_con_pag']) for r in registros.values() if r['status'] == 'importada' and r['cd_con_pag']}))
 
     hoje_prazo = prazo_minimo(boletos_rota._agora_local())
     resultado, resumo = [], {e: {'quantidade': 0, 'valor_liquido': Decimal('0')} for e in ETAPAS}
@@ -149,7 +157,8 @@ def conferencia_financeiro(
             continue
         if cd_multi_empresa is not None and item.get('cd_multi_empresa') != cd_multi_empresa:
             continue
-        fase = _etapa(item, registro)
+        pagamento = pagamentos.get(int(registro['cd_con_pag'])) if registro and registro['cd_con_pag'] else None
+        fase = _etapa(item, registro, pagamento)
         liquido = _decimal(item.get('valor_liquido')) or Decimal('0')
         servicos = _decimal(item.get('valor_servicos')) or Decimal('0')
         resumo[fase]['quantidade'] += 1
@@ -170,7 +179,8 @@ def conferencia_financeiro(
             'boletos': bols,
             'pendencias': _pendencias_da_nota(item, bols) if fase == 'pendencia' else [],
             'importacao': registro,
-            'pode_desfazer': bool(registro and registro['status'] == 'importada'),
+            'pagamento': pagamento,
+            'pode_desfazer': fase == 'importada' and not (pagamento and pagamento['quitadas']),
         })
     resultado.sort(key=lambda i: (i['primeiro_vencimento'] or date.max, i['data_emissao'] or date.min))
     return {

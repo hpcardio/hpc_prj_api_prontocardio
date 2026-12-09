@@ -22,6 +22,7 @@ from app_prontocardio.routers import (
     biq_conferencia_nfs,
     central_atendimento,
     contas_pagar,
+    contas_pagar_baixas,
     contas_pagar_boletos,
     contas_pagar_extratos,
     contas_pagar_financeiro,
@@ -181,6 +182,7 @@ app.include_router(contas_pagar_boletos.router)
 app.include_router(contas_pagar_financeiro.router)
 app.include_router(contas_pagar_nfse_manual.router)
 app.include_router(contas_pagar_extratos.router)
+app.include_router(contas_pagar_baixas.router)
 app.include_router(contas_receber.router)
 app.include_router(contas_receber_vinculos.router)
 app.include_router(reconciliacao_rede.router)
