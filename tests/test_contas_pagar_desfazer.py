@@ -269,6 +269,7 @@ def test_conferencia_junta_boletos_prazo_e_importacao(monkeypatch):
     monkeypatch.setattr(rota, '_gestor', lambda u: True)
     monkeypatch.setattr(rota, 'listar_recebidas', lambda *a, **k: {'desde': date(2026, 10, 1), 'itens': itens})
     monkeypatch.setattr(rota.boletos_rota, '_agora_local', lambda: datetime(2026, 11, 18, 10, 0))
+    monkeypatch.setattr(rota, 'situacao_dos_titulos', lambda oracle, titulos: {})
     boleto = {'banco': '033', 'linha_digitavel': '0339', 'origem_leitura': 'pdf', 'enviado_em': datetime(2026, 11, 18, 9),
               'prazo_minimo': date(2026, 11, 24), 'justificativa_atraso': None, 'enviado_por_nome': 'Setor'}
 
