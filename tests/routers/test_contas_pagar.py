@@ -566,6 +566,8 @@ def test_consulta_oracle_traz_campos_da_planilha_do_mv():
     assert sem['pagamentos_mv'] == []
     assert sem['empresa'] is None
     assert sem['cd_multi_empresa'] is None
+    assert sem['codigo_processo'] is None
+    assert sem['conta_contabil'] is None
 
 
 def test_titulo_traz_cada_pagamento_do_mv_e_a_empresa():
@@ -583,6 +585,10 @@ def test_titulo_traz_cada_pagamento_do_mv_e_a_empresa():
         'data_pagamento_mv': datetime(2026, 12, 2),
         'pagamentos_mv': '2026-12-01=937.50;2026-12-02=62.5;=0',
         'cd_multi_empresa': 2, 'empresa': 'PRONTO ATENDIMENTO',
+        'codigo_processo': Decimal('1413'),
+        'processo': 'Contas a Pagar de Diversos',
+        'codigo_conta_contabil': Decimal('243'),
+        'conta_contabil': 'FORNECEDORES',
     }]])
 
     (titulo,) = contas_pagar._consultar_titulos_oracle(oracle, [10])
@@ -594,6 +600,10 @@ def test_titulo_traz_cada_pagamento_do_mv_e_a_empresa():
     ]
     assert titulo['cd_multi_empresa'] == 2
     assert titulo['empresa'] == 'PRONTO ATENDIMENTO'
+    assert titulo['codigo_processo'] == 1413
+    assert titulo['processo'] == 'Contas a Pagar de Diversos'
+    assert titulo['codigo_conta_contabil'] == 243
+    assert titulo['conta_contabil'] == 'FORNECEDORES'
 
 
 def test_consulta_de_titulos_le_a_data_de_cada_pagamento():
@@ -609,6 +619,13 @@ def test_consulta_de_titulos_le_a_data_de_cada_pagamento():
     todos = contas_pagar.ORACLE_TITULOS_TODOS_QUERY.text
     assert 'pg.pagamentos_mv' in todos
     assert 'LEFT JOIN dbamv.CON_PAG cp' in todos
+    # Processo (por empresa) e conta contábil do título, como na M_CONPAG_RES.
+    for trecho in ('MAX(pr.ds_processo) AS processo',
+                   'pr.cd_multi_empresa = cp.cd_multi_empresa',
+                   'plc.cd_reduzido = cp.cd_reduzido',
+                   'p.codigo_conta_contabil'):
+        assert trecho in sql, trecho
+        assert trecho in todos, trecho
 
 
 def test_titulo_quitado_vem_sem_saldo_e_depois_dos_abertos(monkeypatch):
