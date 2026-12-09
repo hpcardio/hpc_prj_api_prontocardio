@@ -237,6 +237,32 @@ def _expandir_honorarios_medicos(
     return atendimentos
 
 
+def _vinculo_de_outro_lancamento_da_conta(
+    session: Session,
+    vinculo: RegistroGlosaDemonstrativoIpm,
+    registro_destino: RegistroGlosa,
+) -> bool:
+    """A linha do demonstrativo está presa à glosa de outro lançamento.
+
+    O mesmo item glosado em dias diferentes (ex.: um medicamento por dia)
+    vira um lançamento por dia no MV, mas a importação do demonstrativo pode
+    ter ligado todas as linhas à glosa de um só lançamento. A linha pode
+    passar para a glosa do lançamento em que a tela a mostra se a glosa atual
+    é da mesma remessa, atendimento, conta e motivo e ainda não tem
+    tratativa (recurso ou acato) própria.
+    """
+    atual = session.get(RegistroGlosa, vinculo.registro_glosa_id)
+    if atual is None or atual.valor_recursado is not None:
+        return False
+    return (
+        atual.cd_lancamento != registro_destino.cd_lancamento
+        and atual.cd_remessa == registro_destino.cd_remessa
+        and atual.cd_atendimento == registro_destino.cd_atendimento
+        and atual.conta == registro_destino.conta
+        and atual.motivo_glosa == registro_destino.motivo_glosa
+    )
+
+
 def _vincular_tratativa_ao_demonstrativo(
     session: Session,
     registro_origem: RegistroGlosa,
@@ -247,10 +273,13 @@ def _vincular_tratativa_ao_demonstrativo(
     if not id_normalizado:
         return
     vinculo = session.get(RegistroGlosaDemonstrativoIpm, id_normalizado)
-    if vinculo is None or vinculo.registro_glosa_id not in {
-        registro_origem.id,
-        registro_tratativa.id,
-    }:
+    if vinculo is None or (
+        vinculo.registro_glosa_id
+        not in {registro_origem.id, registro_tratativa.id}
+        and not _vinculo_de_outro_lancamento_da_conta(
+            session, vinculo, registro_tratativa
+        )
+    ):
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT,
             detail=(
@@ -1517,6 +1546,10 @@ def registrar_glosa(
                 registro_glosa,
                 payload.demonstrativo_id_registro,
             )
+        elif vinculo is not None and _vinculo_de_outro_lancamento_da_conta(
+            session, vinculo, registro_glosa
+        ):
+            vinculo.registro_glosa_id = registro_glosa.id
     sincronizar_processo_recurso_issec(session, payload, usuario_atual.id)
     session.commit()
     session.refresh(registro_glosa)
