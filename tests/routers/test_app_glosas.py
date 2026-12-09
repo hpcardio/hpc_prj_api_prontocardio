@@ -930,6 +930,138 @@ def test_vinculo_da_linha_do_demonstrativo_migra_de_forma_idempotente(
     assert outro_vinculo.registro_glosa_id == origem.id
 
 
+def _glosa_sem_tratativa(session, usuario, cd_lancamento):
+    registro = registrar_glosa(
+        RegistroGlosaCreate(
+            **registro_glosa_payload(cd_lancamento=cd_lancamento)
+        ),
+        usuario,
+        session,
+    )
+    registro.processo_recurso = None
+    registro.qtd_recursado = None
+    registro.valor_recursado = None
+    registro.dt_recurso = None
+    return registro
+
+
+def _linha_do_demonstrativo(session, id_registro, registro):
+    linha = RegistroGlosaDemonstrativoIpm(
+        id_registro=id_registro,
+        registro_glosa_id=registro.id,
+        criterio_correspondencia='teste',
+    )
+    linha.data_importacao = datetime(2026, 6, 10, 10, 0)
+    session.add(linha)
+    session.commit()
+    return linha
+
+
+def test_linha_presa_a_glosa_de_outro_lancamento_da_conta_migra(
+    session,
+    usuario_teste,
+):
+    # Mesmo item glosado em dois dias: um lançamento por dia no MV, mas a
+    # importação ligou a linha do 2º dia à glosa do 1º lançamento.
+    dia_1 = _glosa_sem_tratativa(session, usuario_teste, 51)
+    dia_2 = _glosa_sem_tratativa(session, usuario_teste, 52)
+    linha = _linha_do_demonstrativo(session, 'linha-dia-2', dia_1)
+
+    recurso = editar_glosa(
+        dia_2.id,
+        RegistroGlosaCreate(
+            **registro_glosa_payload(
+                cd_lancamento=52,
+                demonstrativo_id_registro=linha.id_registro,
+            )
+        ),
+        usuario_teste,
+        session,
+    )
+
+    session.refresh(linha)
+    assert recurso.cd_lancamento == dia_2.cd_lancamento
+    assert linha.registro_glosa_id == recurso.id
+    assert dia_1.valor_recursado is None
+
+
+def test_post_de_linha_presa_a_outro_lancamento_migra_o_vinculo(
+    session,
+    usuario_teste,
+):
+    dia_1 = _glosa_sem_tratativa(session, usuario_teste, 51)
+    linha = _linha_do_demonstrativo(session, 'linha-dia-3', dia_1)
+
+    recurso = registrar_glosa(
+        RegistroGlosaCreate(
+            **registro_glosa_payload(
+                cd_lancamento=53,
+                demonstrativo_id_registro=linha.id_registro,
+            )
+        ),
+        usuario_teste,
+        session,
+    )
+
+    session.refresh(linha)
+    assert linha.registro_glosa_id == recurso.id
+
+
+def test_linha_de_glosa_ja_tratada_em_outro_lancamento_nao_migra(
+    session,
+    usuario_teste,
+):
+    tratada = registrar_glosa(
+        RegistroGlosaCreate(**registro_glosa_payload(cd_lancamento=51)),
+        usuario_teste,
+        session,
+    )
+    dia_2 = _glosa_sem_tratativa(session, usuario_teste, 52)
+    linha = _linha_do_demonstrativo(session, 'linha-tratada', tratada)
+
+    with pytest.raises(HTTPException, match='nao pertence ao item'):
+        editar_glosa(
+            dia_2.id,
+            RegistroGlosaCreate(
+                **registro_glosa_payload(
+                    cd_lancamento=52,
+                    demonstrativo_id_registro=linha.id_registro,
+                )
+            ),
+            usuario_teste,
+            session,
+        )
+    session.rollback()
+    session.refresh(linha)
+    assert linha.registro_glosa_id == tratada.id
+
+
+def test_linha_de_outra_conta_continua_recusada(session, usuario_teste):
+    outra_conta = registrar_glosa(
+        RegistroGlosaCreate(
+            **registro_glosa_payload(cd_lancamento=51, conta=999)
+        ),
+        usuario_teste,
+        session,
+    )
+    outra_conta.valor_recursado = None
+    dia_2 = _glosa_sem_tratativa(session, usuario_teste, 52)
+    linha = _linha_do_demonstrativo(session, 'linha-outra-conta', outra_conta)
+
+    with pytest.raises(HTTPException, match='nao pertence ao item'):
+        editar_glosa(
+            dia_2.id,
+            RegistroGlosaCreate(
+                **registro_glosa_payload(
+                    cd_lancamento=52,
+                    demonstrativo_id_registro=linha.id_registro,
+                )
+            ),
+            usuario_teste,
+            session,
+        )
+
+
 def test_tratativas_de_linhas_duplicadas_nao_somam_quantidades(
     session,
     usuario_teste,
