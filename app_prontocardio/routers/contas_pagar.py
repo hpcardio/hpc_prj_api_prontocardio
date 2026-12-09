@@ -374,11 +374,19 @@ parcelas AS (
            MAX(a.data_acordo) AS data_acordo,
            MAX(a.parcela_nova) AS acordo_parcela_nova,
            MAX(cp.cd_multi_empresa) AS cd_multi_empresa,
-           MAX(me.ds_multi_empresa) AS empresa
+           MAX(me.ds_multi_empresa) AS empresa,
+           -- Processo e conta contábil do título, como na M_CONPAG_RES.
+           MAX(cp.cd_processo) AS codigo_processo,
+           MAX(pr.ds_processo) AS processo,
+           MAX(cp.cd_reduzido) AS codigo_conta_contabil,
+           MAX(plc.ds_conta) AS conta_contabil
      FROM dbamv.HPC_V_CONTAS_A_PAGAR v
      LEFT JOIN acordos a ON a.cd_itcon_pag = v.codigo_parcela_pk
      LEFT JOIN dbamv.CON_PAG cp ON cp.cd_con_pag = v.codigo_do_contas_a_pagar
      LEFT JOIN dbamv.MULTI_EMPRESAS me ON me.cd_multi_empresa = cp.cd_multi_empresa
+     LEFT JOIN dbamv.PROCESSO pr ON pr.cd_processo = cp.cd_processo
+                                AND pr.cd_multi_empresa = cp.cd_multi_empresa
+     LEFT JOIN dbamv.PLANO_CONTAS plc ON plc.cd_reduzido = cp.cd_reduzido
      WHERE v.codigo_do_fornecedor IN :codigos_fornecedor
         OR ({REFERENCIA_SEM_CADASTRO_SQL}) IN :referencias_sem_cadastro
      GROUP BY v.codigo_do_fornecedor, v.codigo_parcela_pk,
@@ -407,6 +415,10 @@ SELECT p.codigo_fornecedor,
        p.data_pagamento_mv,
        p.cd_multi_empresa,
        p.empresa,
+       p.codigo_processo,
+       p.processo,
+       p.codigo_conta_contabil,
+       p.conta_contabil,
        p.vencimento_original,
        p.data_acordo,
        p.acordo_parcela_nova
@@ -454,6 +466,10 @@ def _decimal(value) -> Decimal:
         return Decimal(str(value or 0)).quantize(CENTAVOS)
     except (InvalidOperation, ValueError):
         return Decimal('0.00')
+
+
+def _inteiro_opcional(value) -> int | None:
+    return None if value is None else int(value)
 
 
 def _decimal_opcional(value) -> Decimal | None:
@@ -644,6 +660,12 @@ def _consultar_titulos_oracle(
             if row.get('cd_multi_empresa') is not None
             else None,
             'empresa': row.get('empresa'),
+            'codigo_processo': _inteiro_opcional(row.get('codigo_processo')),
+            'processo': row.get('processo'),
+            'codigo_conta_contabil': _inteiro_opcional(
+                row.get('codigo_conta_contabil')
+            ),
+            'conta_contabil': row.get('conta_contabil'),
             # Acordo: vencimento original (já vencido) e data em que o
             # vencimento foi alterado no MV.
             'data_vencimento_original': _normalizar_data(
