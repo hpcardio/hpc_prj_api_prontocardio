@@ -77,6 +77,7 @@ QUALITY_QUESTIONS = (
     "Dispositivos invasivos",
 )
 QUALITY_ANSWERS = {"Sim", "Não", "Não se aplica"}
+QUALITY_MAX_ATTACHMENTS_PER_FINDING = 5
 
 
 class QualityAssessmentPayload(BaseModel):
@@ -1642,15 +1643,27 @@ def criar_avaliacao_qualidade(
     for finding in findings:
         index = finding.get("index")
         note = str(finding.get("note") or "")
-        attachment = finding.get("attachment")
+        attachments = finding.get("attachments")
+        legacy_attachment = finding.get("attachment")
+        if attachments is None:
+            attachments = [legacy_attachment] if legacy_attachment else []
+        if not isinstance(attachments, list) or len(attachments) > QUALITY_MAX_ATTACHMENTS_PER_FINDING:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Cada item permite no máximo {QUALITY_MAX_ATTACHMENTS_PER_FINDING} imagens.",
+            )
         if not isinstance(index, int) or not 0 <= index < len(QUALITY_QUESTIONS) or answers[index] != "Não":
             raise HTTPException(status_code=422, detail="Evidência vinculada a um item inválido.")
         if len(note) > 2000:
             raise HTTPException(status_code=422, detail="A observação do item deve ter no máximo 2.000 caracteres.")
-        if attachment:
+        for attachment in attachments:
+            if not isinstance(attachment, dict):
+                raise HTTPException(status_code=422, detail="A imagem anexada é inválida.")
             data = str(attachment.get("data") or "")
             if not data.startswith("data:image/jpeg;base64,") or len(data) > 1_500_000:
                 raise HTTPException(status_code=422, detail="A imagem anexada é inválida ou muito grande.")
+        finding["attachments"] = attachments
+        finding.pop("attachment", None)
     with Session(postgres_engine) as session:
         row = session.execute(
             text(f'''INSERT INTO {_quality_table()} (

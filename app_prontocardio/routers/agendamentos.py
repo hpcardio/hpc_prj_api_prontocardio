@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -1685,8 +1686,9 @@ def reagendar_agendamento(
     }
 
 
-CONSULTA_PACIENTES = text(
-    """
+def _consulta_pacientes_individual(filtro: str) -> TextClause:
+    return text(
+        f"""
     SELECT *
       FROM (
         SELECT p.CD_PACIENTE AS cd_paciente,
@@ -1714,12 +1716,26 @@ CONSULTA_PACIENTES = text(
                cid.CD_UF AS cd_uf
           FROM DBAMV.PACIENTE p
           LEFT JOIN DBAMV.CIDADE cid ON cid.CD_CIDADE = p.CD_CIDADE
-         WHERE p.CD_PACIENTE = :codigo
-            OR REGEXP_REPLACE(p.NR_CPF, '[^0-9]', '') = :cpf
-            OR UPPER(p.NM_PACIENTE) LIKE :nome
+         WHERE {filtro}
          ORDER BY p.NM_PACIENTE, p.CD_PACIENTE
       )
      WHERE ROWNUM <= :limite
+        """
+    )
+
+
+CONSULTA_PACIENTES = _consulta_pacientes_individual(
+    """
+    p.CD_PACIENTE = :codigo
+    OR REGEXP_REPLACE(p.NR_CPF, '[^0-9]', '') = :cpf
+    OR UPPER(p.NM_PACIENTE) LIKE :nome
+    """
+)
+CONSULTA_PACIENTES_CELULAR = _consulta_pacientes_individual(
+    """
+    p.NR_DDD_CELULAR = :ddd
+    AND p.NR_CELULAR = :numero
+    AND (p.NR_DDI_CELULAR IS NULL OR p.NR_DDI_CELULAR = '55')
     """
 )
 
@@ -3099,45 +3115,89 @@ def consultar_tipos_consulta(
     return {'tipos': [dict(row) for row in rows], 'total': len(rows)}
 
 
+def _separar_celular_brasileiro(celular: str) -> tuple[str, str]:
+    valor = celular.strip()
+    digitos = re.sub(r'[^0-9]', '', valor)
+    tem_ddi = re.fullmatch(r'55[0-9]{11}', digitos) is not None
+    nacional = digitos[2:] if tem_ddi else digitos
+    if (
+        not re.fullmatch(r'\+?[0-9(). -]+', valor)
+        or (valor.startswith('+') and not tem_ddi)
+        or not re.fullmatch(r'[1-9][0-9]9[0-9]{8}', nacional)
+    ):
+        raise HTTPException(
+            status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+            detail='Informe um celular brasileiro completo com DDD.',
+        )
+    return nacional[:2], nacional[2:]
+
+
 @router.get(
     '/pacientes',
     status_code=HTTPStatus.OK,
     response_model=PacientesEncontrados,
+    responses={
+        409: {'description': 'Celular compartilhado. Solicite o CPF.'}
+    },
 )
-def consultar_pacientes(
+def consultar_pacientes(  # noqa: PLR0913 - parâmetros da rota e dependências
     usuario_atual: ValidaUsuarioAtual,
-    termo: Annotated[str, Query(min_length=3, max_length=80)],
+    response: Response,
+    termo: Annotated[str | None, Query(min_length=3, max_length=80)] = None,
     limite: Annotated[int, Query(ge=1, le=20)] = 10,
     session: Session = Depends(get_session_oracle),
+    celular: Annotated[
+        str | None,
+        Query(description='Celular com DDD e DDI brasileiro opcional.'),
+    ] = None,
 ):
+    """Use somente termo (CPF, nome ou código) ou somente celular."""
     bloquear_operacao_interna_para_paciente(usuario_atual)
-    termo_limpo = termo.strip()
-    digitos = ''.join(
-        caractere for caractere in termo_limpo if caractere.isdigit()
-    )
-    codigo = int(termo_limpo) if termo_limpo.isdigit() else -1
-    cpf = digitos if len(digitos) == TAMANHO_CPF else '-1'
+    if (termo is None) == (celular is None):
+        raise HTTPException(
+            status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+            detail='Informe apenas um filtro: termo ou celular.',
+        )
+
+    if celular is not None:
+        ddd, numero = _separar_celular_brasileiro(celular)
+        consulta = CONSULTA_PACIENTES_CELULAR
+        # Two records suffice to detect ambiguity even when limite=1.
+        params = {'ddd': ddd, 'numero': numero, 'limite': 2}
+        response.headers['Cache-Control'] = 'no-store'
+    else:
+        assert termo is not None
+        termo_limpo = termo.strip()
+        digitos = ''.join(
+            caractere for caractere in termo_limpo if caractere.isdigit()
+        )
+        consulta = CONSULTA_PACIENTES
+        params = {
+            'codigo': int(termo_limpo) if termo_limpo.isdigit() else -1,
+            'cpf': digitos if len(digitos) == TAMANHO_CPF else '-1',
+            'nome': f'%{termo_limpo.upper()}%',
+            'limite': limite,
+        }
 
     try:
-        rows = (
-            session
-            .execute(
-                CONSULTA_PACIENTES,
-                {
-                    'codigo': codigo,
-                    'cpf': cpf,
-                    'nome': f'%{termo_limpo.upper()}%',
-                    'limite': limite,
-                },
-            )
-            .mappings()
-            .all()
-        )
+        rows = session.execute(consulta, params).mappings().all()
     except SQLAlchemyError as exc:
         raise HTTPException(
             status_code=HTTPStatus.SERVICE_UNAVAILABLE,
             detail='Nao foi possivel consultar os pacientes no MV.',
         ) from exc
+
+    if celular is not None and len(rows) > 1:
+        raise HTTPException(
+            status_code=HTTPStatus.CONFLICT,
+            detail={
+                'codigo': 'CELULAR_COMPARTILHADO',
+                'mensagem': (
+                    'Celular vinculado a mais de um cadastro. Informe o CPF.'
+                ),
+            },
+            headers={'Cache-Control': 'no-store'},
+        )
 
     pacientes = []
     for row in rows:
