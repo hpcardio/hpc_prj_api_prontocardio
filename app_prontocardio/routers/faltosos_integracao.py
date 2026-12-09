@@ -13,7 +13,33 @@ from app_prontocardio.routers.faltosos import FUSO_BRASIL, UsuarioAtual
 router = APIRouter(prefix='/operacional/faltosos', tags=['operacional'])
 G4FLEX = 'g4flex@hospitalprontocardio.com.br'
 
-CONSULTA = text("""
+CRITERIO_FALTA = """
+(
+    i.TP_PRESENCA_FALTA = 'F'
+    OR (
+        i.TP_PRESENCA_FALTA IS NULL
+        AND i.CD_ATENDIMENTO IS NULL
+        AND i.CD_ATENDIMENTO_PAI IS NULL
+        AND NOT EXISTS (
+            SELECT 1
+              FROM DBAMV.IT_AGENDA_CENTRAL filho
+              JOIN DBAMV.ATENDIME af
+                ON af.CD_ATENDIMENTO = filho.CD_ATENDIMENTO
+             WHERE filho.CD_IT_AGENDA_PAI = i.CD_IT_AGENDA_CENTRAL
+               AND af.CD_PACIENTE = i.CD_PACIENTE
+        )
+        AND NOT EXISTS (
+            SELECT 1
+              FROM DBAMV.ATENDIME a
+             WHERE a.CD_PACIENTE = i.CD_PACIENTE
+               AND a.DT_ATENDIMENTO >= :inicio
+               AND a.DT_ATENDIMENTO < :fim
+        )
+    )
+)
+"""
+
+CONSULTA = text(f"""
 WITH elegiveis AS (
     SELECT i.CD_IT_AGENDA_CENTRAL AS cd_it_agenda_central,
            i.CD_ITEM_AGENDAMENTO AS cd_item_agendamento,
@@ -31,7 +57,7 @@ WITH elegiveis AS (
      WHERE i.HR_AGENDA >= :inicio AND i.HR_AGENDA < :fim
        AND i.CD_IT_AGENDA_CENTRAL > :apos
        AND i.CD_IT_AGENDA_PAI IS NULL
-       AND i.TP_PRESENCA_FALTA = 'F'
+       AND {CRITERIO_FALTA}
        AND NVL(i.SN_ATENDIDO, 'N') <> 'S'
        AND NVL(i.TP_SITUACAO, 'M') <> 'C'
        AND NVL(ac.SN_FALTA, 'N') <> 'S'
@@ -59,7 +85,7 @@ SELECT cd_it_agenda_central, cd_item_agendamento, modalidade,
   FROM elegiveis
  WHERE ddi = '55'
    AND REGEXP_LIKE(ddd, '^[1-9][1-9]$')
-   AND REGEXP_LIKE(numero, '^9[0-9]{8}$')
+   AND REGEXP_LIKE(numero, '^9[0-9]{{8}}$')
  ORDER BY cd_it_agenda_central
  FETCH FIRST :busca ROWS ONLY
 """)

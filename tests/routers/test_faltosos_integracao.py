@@ -142,7 +142,9 @@ def test_sql_exclui_desfechos_inaptos_e_distingue_exame_com_prestador():
             CREATE TABLE DBAMV.IT_AGENDA_CENTRAL (
               CD_IT_AGENDA_CENTRAL, CD_ITEM_AGENDAMENTO, CD_AGENDA_CENTRAL,
               CD_PACIENTE, HR_AGENDA, CD_IT_AGENDA_PAI, TP_PRESENCA_FALTA,
-              SN_ATENDIDO, TP_SITUACAO);
+              SN_ATENDIDO, TP_SITUACAO, CD_ATENDIMENTO, CD_ATENDIMENTO_PAI);
+            CREATE TABLE DBAMV.ATENDIME (
+              CD_ATENDIMENTO, CD_PACIENTE, DT_ATENDIMENTO);
             CREATE TABLE DBAMV.AGENDA_CENTRAL (
               CD_AGENDA_CENTRAL, CD_PRESTADOR, SN_FALTA, SN_ATIVO);
             CREATE TABLE DBAMV.ITEM_AGENDAMENTO (CD_ITEM_AGENDAMENTO, TP_ITEM);
@@ -155,21 +157,32 @@ def test_sql_exclui_desfechos_inaptos_e_distingue_exame_com_prestador():
             INSERT INTO DBAMV.PACIENTE VALUES
               (1,55,85,998765432,'S',NULL),
               (2,55,85,12345678,'S',NULL),
-              (3,55,85,998765432,'S',NULL);
+              (3,55,85,998765432,'S',NULL),
+              (4,55,85,998765432,'S',NULL);
+            INSERT INTO DBAMV.ATENDIME VALUES
+              (201,4,'2026-12-08 12:00'),
+              (202,1,'2026-12-10 09:00');
             INSERT INTO DBAMV.IT_AGENDA_CENTRAL VALUES
-              (1,1,1,1,'2026-12-08 08:00',NULL,'F','N','M'),
-              (2,2,1,1,'2026-12-08 08:00',NULL,'F','N','M'),
-              (3,3,1,1,'2026-12-08 08:00',NULL,'F','N','M'),
-              (4,1,1,1,'2026-12-08 08:00',NULL,NULL,'N','M'),
-              (5,1,1,1,'2026-12-08 08:00',NULL,'F','S','M'),
-              (6,1,1,1,'2026-12-08 08:00',NULL,'F','N','C'),
-              (7,1,2,1,'2026-12-08 08:00',NULL,'F','N','M'),
-              (8,1,3,1,'2026-12-08 08:00',NULL,'F','N','M'),
-              (9,1,1,2,'2026-12-08 08:00',NULL,'F','N','M'),
-              (10,1,1,3,'2026-12-08 08:00',NULL,'F','N','M'),
-              (11,1,1,3,'2026-12-10 08:00',NULL,NULL,'N','M'),
-              (12,1,1,1,'2026-12-08 08:00',1,'F','N','M'),
-              (13,1,1,1,'2026-12-09 08:00',NULL,'F','N','M');
+              (1,1,1,1,'2026-12-08 08:00',NULL,'F','N','M',NULL,NULL),
+              (2,2,1,1,'2026-12-08 08:00',NULL,'F','N','M',NULL,NULL),
+              (3,3,1,1,'2026-12-08 08:00',NULL,'F','N','M',NULL,NULL),
+              (4,1,1,1,'2026-12-08 08:00',NULL,NULL,'N','M',NULL,NULL),
+              (5,1,1,1,'2026-12-08 08:00',NULL,NULL,'S','M',NULL,NULL),
+              (6,1,1,1,'2026-12-08 08:00',NULL,NULL,'N','C',NULL,NULL),
+              (7,1,2,1,'2026-12-08 08:00',NULL,NULL,'N','M',NULL,NULL),
+              (8,1,3,1,'2026-12-08 08:00',NULL,NULL,'N','M',NULL,NULL),
+              (9,1,1,2,'2026-12-08 08:00',NULL,NULL,'N','M',NULL,NULL),
+              (10,1,1,3,'2026-12-08 08:00',NULL,NULL,'N','M',NULL,NULL),
+              (11,1,1,3,'2026-12-10 08:00',NULL,NULL,'N','M',NULL,NULL),
+              (12,1,1,1,'2026-12-08 08:00',1,'F','N','M',NULL,NULL),
+              (13,1,1,1,'2026-12-09 08:00',NULL,'F','N','M',NULL,NULL),
+              (14,2,1,4,'2026-12-08 08:00',NULL,NULL,'N','M',NULL,NULL),
+              (15,1,1,1,'2026-12-08 08:00',NULL,NULL,'N','M',202,NULL),
+              (16,1,1,1,'2026-12-08 08:00',NULL,NULL,'N','M',NULL,202),
+              (17,1,1,1,'2026-12-08 08:00',NULL,NULL,'N','M',NULL,NULL),
+              (18,1,1,1,'2026-12-08 08:00',17,NULL,'N','M',202,NULL),
+              (19,1,1,1,'2026-12-08 08:00',NULL,'P','N','M',NULL,NULL),
+              (20,2,1,1,'2026-12-08 08:00',NULL,NULL,'N','M',NULL,NULL);
         """)
         consulta = str(faltosos_integracao.CONSULTA).replace(
             'FETCH FIRST :busca ROWS ONLY', 'LIMIT :busca'
@@ -188,4 +201,6 @@ def test_sql_exclui_desfechos_inaptos_e_distingue_exame_com_prestador():
             (1, 1, 'consulta', '+5585998765432'),
             (2, 2, 'exame', '+5585998765432'),
             (3, 3, 'exame', '+5585998765432'),
+            (4, 1, 'consulta', '+5585998765432'),
+            (20, 2, 'exame', '+5585998765432'),
         ]
