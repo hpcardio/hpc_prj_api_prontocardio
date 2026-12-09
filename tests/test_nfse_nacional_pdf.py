@@ -15,7 +15,7 @@ from app_prontocardio.services.nfse_nacional_pdf import gerar_pdf_nfse_nacional
 
 CHAVE = '23044002211222333000181000000000004226121234567890'
 
-ABAS = {
+ABAS = {  # layout anterior da tela Visualizar
     'cabecalho': {
         'Identificação da NFS-e': {'Chave de acesso': CHAVE, 'Data de geração': '08/12/2026 às 11:11:04-03:00'},
         'Identificação do DPS': {'Número': '12', 'Série': '70000'},
@@ -33,35 +33,75 @@ NACIONAL = {
     'chave_acesso': CHAVE, 'numero_nfse': '42', 'situacao_nfse': 'gerada',
     'prestador_cnpj': '11222333000181', 'prestador_razao_social': 'EMPRESA TESTE LTDA',
     'tomador_cnpj': '11444777000161', 'tomador_razao_social': 'HOSPITAL TESTE LTDA',
-    'abas': ABAS, 'extraido_em': datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc),
+    'competencia_nfse': '2026-12-01', 'abas': ABAS, 'extraido_em': datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc),
+}
+
+
+# Layout da tela Visualizar desde 09/12/2026 (abas Pessoas, Serviço e Valores).
+ABAS_NOVO = {
+    'cabecalho': {
+        'Informações da NFS-e': {'Chave de acesso': CHAVE, 'Número': '42', 'Data de geração': '09/12/2026 às 07:43:57-00:00',
+                                 'Situação': '100 - NFS-e Gerada', 'Emitente': '1 - Prestador', 'Município Emissor': 'Fortaleza/CE',
+                                 'Ambiente Gerador': '2 - Sistema Próprio'},
+        'Informações da DPS': {'Número': '12', 'Série': '70000', 'Data de emissão': '09/12/2026 às 07:40:00-00:00'},
+    },
+    'pessoas': {
+        'Prestador/Fornecedor': {'CNPJ': '11.222.333/0001-81', 'Razão Social': 'EMPRESA TESTE LTDA', 'Telefone': '(85) 0000-0000',
+                                 'Endereço do Estabelecimento/Domicílio': 'RUA TESTE , 10 /SALA 1 , Bairro CENTRO , CEP 60000000 , Fortaleza/CE',
+                                 'Situação Perante o Simples Nacional': 'Não Optante'},
+        'Tomador/Adquirente': {'CNPJ': '11.444.777/0001-61', 'Nome/Razão Social': 'HOSPITAL TESTE LTDA'},
+    },
+    'servicos': {'Serviço Prestado': {'Código de Tributação Nacional': '141001 - LAVANDERIAS', 'Município': 'Fortaleza/CE',
+                                      'Descrição do serviço': 'Lavagem de enxoval de teste'}},
+    'valores': {
+        'ISSQN': {'Valor do Serviço': 'R$ 3.000,00', 'Base de Cálculo': 'R$ 3.000,00', 'Alíquota': '5,00 %',
+                  'Valor do ISSQN': 'R$ 150,00', 'Retenção': '2 - Retido pelo Tomador', 'Tributação do ISSQN': '1 - Operação Tributável'},
+        'IBS/CBS': {'Valor IBS Total': 'R$ 3,00', 'Valor CBS Total': 'R$ 27,00', 'Alíquota CBS': '0,90 %'},
+        'Outros Tributos': {'IRRF': 'R$ 30,00'},
+        'Valores totais da NFS-e': {'Valor Líquido': 'R$ 2.820,00', 'Valor total NFS-e': 'R$ 2.850,00'},
+        'Total dos tributos': {'Federal': 'R$ 100,00', 'Municipal': 'R$ 150,00'},
+    },
+    'eventos': [],
 }
 
 
 def _texto(pdf: bytes) -> str:
-    return ' '.join(p.extract_text() for p in PdfReader(BytesIO(pdf)).pages)
+    return ' '.join(' '.join(p.extract_text().split()) for p in PdfReader(BytesIO(pdf)).pages)
 
 
-def test_pdf_traz_as_abas_do_emissor_nacional():
-    pdf = gerar_pdf_nfse_nacional(NACIONAL, gerado_em=datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc))
+def test_pdf_no_leiaute_do_danfse_com_o_layout_anterior_da_tela():
+    pdf = gerar_pdf_nfse_nacional(NACIONAL)
     texto = _texto(pdf)
 
     assert pdf.startswith(b'%PDF')
-    for trecho in ('NFS-e recebida - Emissor Nacional', CHAVE, 'EMPRESA TESTE LTDA', 'HOSPITAL TESTE LTDA',
-                   'NFS-e', 'Pessoas', 'Serviço', 'Outros Tributos', 'R$ 1.000,00', '2 - Retido pelo Tomador',
-                   'Plantões médicos de teste', 'R$ 46,50', 'Não substitui o DANFSe oficial'):
+    for trecho in ('DANFSe v2.0', 'Documento Auxiliar da NFS-e', 'CHAVE DE ACESSO DA NFS-e', CHAVE,
+                   'PRESTADOR / FORNECEDOR', 'TOMADOR / ADQUIRENTE', 'SERVIÇO PRESTADO', 'TRIBUTAÇÃO MUNICIPAL (ISSQN)',
+                   'TRIBUTAÇÃO FEDERAL (EXCETO CBS)', 'VALOR TOTAL DA NFS-e', 'INFORMAÇÕES COMPLEMENTARES',
+                   'DATA CIENTIFICAÇÃO', 'EMPRESA TESTE LTDA', 'HOSPITAL TESTE LTDA', '11.222.333/0001-81',
+                   'R$ 1.000,00', 'Retido pelo Tomador', 'Plantões médicos de teste', 'R$ 46,50', '12/2026',
+                   '08/12/2026 11:11:04'):
         assert trecho in texto, trecho
-    assert 'Inscrição Municipal' not in texto  # campos vazios ("-") ficam de fora
-    assert 'NFS-e CANCELADA' not in texto
+    # Líquido = serviço - ISS retido (sem valor do ISSQN na nota) - IRRF - contribuições.
+    assert 'R$ 938,50' in texto
+    assert 'TRIBUTAÇÃO IBS/CBS' not in texto
+    assert 'CANCELADA' not in texto
 
 
-def test_pdf_destaca_nota_cancelada_e_mostra_o_evento():
-    abas = {**ABAS, 'eventos': [{'evento': 'Evento de Cancelamento de NFS-e',
-                                 'campos': {'Justificativa': 'Erro na emissão', 'Data do Evento': '16/11/2026 às 18:23:24-03:00'}}]}
-    texto = _texto(gerar_pdf_nfse_nacional({**NACIONAL, 'situacao_nfse': 'cancelada', 'abas': abas}))
+def test_pdf_no_leiaute_do_danfse_com_o_layout_novo_da_tela():
+    texto = _texto(gerar_pdf_nfse_nacional({**NACIONAL, 'abas': ABAS_NOVO}))
 
-    assert 'NFS-e CANCELADA' in texto
-    assert 'Eventos' in texto
-    assert 'Erro na emissão' in texto
+    for trecho in ('DANFSe v2.0', 'Município: Fortaleza - CE', 'NFS-e Gerada', 'Prestador', 'TRIBUTAÇÃO IBS/CBS',
+                   'R$ 3.000,00', 'R$ 2.820,00', 'R$ 2.850,00', 'R$ 30,00', '141001', 'LAVANDERIAS',
+                   'RUA TESTE, 10 /SALA 1, CENTRO', '60000-000', 'Fortaleza / CE', 'Operação Tributável',
+                   'Lei nº 12.741/2012', '09/12/2026 07:43:57', '2304400'):
+        assert trecho in texto, trecho
+
+
+def test_pdf_marca_nota_cancelada():
+    texto = _texto(gerar_pdf_nfse_nacional({**NACIONAL, 'situacao_nfse': 'cancelada'}))
+
+    assert 'CANCELADA' in texto
+    assert 'NFS-e Cancelada' in texto
 
 
 def test_pdf_sem_abas_nao_quebra():

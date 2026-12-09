@@ -412,7 +412,7 @@ SQL_PDF_MANUAL = text('SELECT arquivo FROM api_prontocardio.contas_pagar_nfse_ma
 
 SQL_NFSE_NACIONAL = text(f"""
 SELECT chave_acesso, numero_nfse, situacao_nfse, prestador_cnpj, prestador_razao_social,
-       tomador_cnpj, tomador_razao_social, abas, extraido_em
+       tomador_cnpj, tomador_razao_social, competencia_nfse, abas, extraido_em
   FROM {TABELA_NFSE_NACIONAL}
  WHERE prestador_cnpj = :cnpj AND numero_nfse = :numero
  ORDER BY data_hora DESC NULLS LAST
