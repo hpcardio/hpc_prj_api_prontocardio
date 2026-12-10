@@ -5762,3 +5762,145 @@ def test_follow_up_resumo_em_pagina_unica(session, usuario_teste):
         incluir_detalhes=False,
     )
     assert resumo['limit'] == financeiro.FOLLOW_UP_SUMMARY_LIMIT
+
+
+def test_resumo_do_relatorio_soma_tratativas_feitas_pelo_demonstrativo(
+    monkeypatch,
+):
+    """Protocolo 6913594: o resumo mostrava tratado 0,00 e pendente igual
+    ao glosado, embora os itens e os totais estivessem tratados.
+
+    As tratativas feitas no detalhe guardam o id da linha do demonstrativo
+    (6ª posição da chave) e o relatório só conhece as 5 primeiras.
+    """
+    processo = 'P335842/2026'
+    remessa = 19257
+    atendimento = 332812
+    conta = 777001
+
+    def linha(id_item, lancamento, descricao, valor_glosa):
+        return {
+            'id_item_relatorio': id_item,
+            'numero_processo': processo,
+            'cd_remessa': remessa,
+            'competencia': date(2026, 7, 1),
+            'valor_conta_relatorio': Decimal('99.15'),
+            'criterio_conta': 'remessa_conta_atendimento',
+            'conta': conta,
+            'cd_lancamento': lancamento,
+            'cd_atendimento': atendimento,
+            'cd_paciente': 7,
+            'nm_paciente': 'PACIENTE TESTE',
+            'cd_prestador': 99,
+            'nm_prestador': 'HOSPITAL PRONTOCARDIO',
+            'cd_convenio': 10,
+            'nm_convenio': 'IPM',
+            'tp_atendimento': 'Internação',
+            'nr_guia': '1',
+            'cd_pro_fat': f'PROC-{lancamento}',
+            'cd_tuss': None,
+            'descricao': descricao,
+            'dt_atendimento': datetime(2026, 7, 4, 8, 0),
+            'dt_alta': datetime(2026, 7, 9, 10, 0),
+            'dt_lancamento': datetime(2026, 7, 4, 9, 0),
+            'qt_lancamento': Decimal('1.00'),
+            'valor_item': Decimal('11.70'),
+            'cd_gru_fat': 1,
+            'ds_gru_fat': 'MEDICAMENTOS',
+            'cd_gru_pro': 2,
+            'ds_gru_pro': 'MEDICAMENTOS',
+            'numero_protocolo': '6913594',
+            'numero_lote': None,
+            'codigo_servico': None,
+            'codigo_glosa': '1801',
+            'codigo_beneficiario': None,
+            'referencia': date(2026, 8, 1),
+            'valor_protocolo': Decimal('99.15'),
+            'valor_glosa_protocolo': Decimal('2.18'),
+            'valor_processado': Decimal('11.70'),
+            'valor_liberado': Decimal('10.76'),
+            'valor_glosa': valor_glosa,
+            'data_realizacao': date(2026, 7, 4),
+            'criterio_demonstrativo': 'relatorio_hpc_conta_guia_servico',
+            'descricao_glosa': 'Valor acima do acordado',
+            'data_abertura': date(2026, 8, 5),
+            'status_processo': 'TRAMITANDO',
+            'motivo_finalizacao': None,
+        }
+
+    rows = [
+        linha('item-1', 1, 'BESILATO DE ANLODIPINO', Decimal('0.07')),
+        # Mesma conta/lançamento repetida no relatório: cada linha do
+        # demonstrativo recebeu a sua tratativa no detalhe.
+        linha('item-2', 2, 'ATORVASTATINA CALCICA', Decimal('0.94')),
+        linha('item-3', 2, 'ATORVASTATINA CALCICA', Decimal('0.94')),
+        linha('item-4', 3, 'AAS 100 MG', Decimal('0.23')),
+    ]
+
+    class Resultado:
+        def mappings(self):
+            return self
+
+        def all(self):
+            return rows
+
+    class Sessao:
+        def execute(self, _query, _params=None):
+            return Resultado()
+
+    def tratativa(id_registro, status, valor):
+        return SimpleNamespace(
+            id=id_registro,
+            sn_ativo='true',
+            status_tratativa=status,
+            valor_recursado=Decimal(valor),
+            motivo_glosa='1801',
+        )
+
+    base = (processo.casefold(), remessa, atendimento, conta)
+    monkeypatch.setattr(
+        financeiro,
+        '_tabela_ipm_existe',
+        lambda *_args: True,
+    )
+    monkeypatch.setattr(
+        financeiro,
+        '_tratativas_demonstrativo_por_item',
+        lambda *_args: {
+            (*base, 1, 'DEMO-1'): [tratativa(11, 'recurso', '0.07')],
+            (*base, 2, 'DEMO-2'): [tratativa(12, 'recurso', '0.94')],
+            (*base, 2, 'DEMO-3'): [tratativa(13, 'recurso', '0.94')],
+            (*base, 3, 'DEMO-4'): [tratativa(14, 'acato', '0.23')],
+        },
+    )
+
+    cards = financeiro._cards_relatorios_follow_up(
+        Sessao(),
+        set(),
+        q=None,
+        cd_remessa=None,
+        convenio=None,
+        processo_original=None,
+        paciente=None,
+        cd_atendimento=None,
+        tipo_atendimento=None,
+        numero_protocolo='6913594',
+    )
+
+    assert len(cards) == 1
+    card = cards[0]
+    assert card['valor_glosado'] == Decimal('2.18')
+    assert card['valor_total_tratado'] == Decimal('2.18')
+    assert card['valor_glosa_pendente'] == Decimal('0.00')
+    assert card['possui_recurso'] is True
+    paciente = card['pacientes'][0]
+    assert paciente['valor_total_tratado'] == Decimal('2.18')
+    assert [item['valor_total_tratado'] for item in paciente['itens']] == [
+        Decimal('0.07'),
+        Decimal('0.94'),
+        Decimal('0.94'),
+        Decimal('0.23'),
+    ]
+    assert all(
+        item['valor_pendente'] == Decimal('0.00') for item in paciente['itens']
+    )
