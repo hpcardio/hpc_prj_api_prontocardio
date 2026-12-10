@@ -6727,6 +6727,82 @@ def _resumo_tratativas_cogestao_remessa(
     return valor_tratado, possui_recurso
 
 
+def _valor_registro_tratativa(registro) -> Decimal:
+    if registro is None:
+        return Decimal('0.00')
+    if isinstance(registro, dict):
+        return _money(registro.get('valor_recursado'))
+    return _money(getattr(registro, 'valor_recursado', None))
+
+
+def _tratado_por_tipo_item(item: dict) -> tuple[Decimal, Decimal]:
+    """Divide o tratado do item em recurso e acato (soma = tratado)."""
+    tratado = _money(item.get('valor_total_tratado'))
+    if tratado <= 0:
+        return Decimal('0.00'), Decimal('0.00')
+    recusa = item.get('registro_recusa')
+    acato_registro = item.get('registro_acato')
+    recurso = min(_valor_registro_tratativa(recusa), tratado)
+    acato = min(
+        _valor_registro_tratativa(acato_registro),
+        tratado - recurso,
+    )
+    resto = tratado - recurso - acato
+    if resto > 0:
+        # Tratado distribuído entre itens sem registro próprio com o valor:
+        # vai para o tipo da tratativa do item.
+        if acato_registro is not None and recusa is None:
+            acato += resto
+        else:
+            recurso += resto
+    return recurso, acato
+
+
+def _totais_tratativas_cards_follow_up(
+    session: Session,
+    cards: list[dict],
+    escopos_sem_itens: list[tuple[str, int, Decimal]],
+) -> tuple[Decimal, Decimal]:
+    """Total recursado/acatado na mesma base do valor tratado.
+
+    Card com itens (consulta filtrada por paciente, atendimento etc.): soma o
+    recurso e o acato de cada item exibido, de modo que recursado + acatado =
+    tratado. Antes o total usava todas as tratativas do processo/remessa,
+    inclusive de outros pacientes, e superava o tratado do filtro. Card sem
+    itens carregados segue o total por processo/remessa.
+    """
+    recursado = acatado = Decimal('0.00')
+    escopos = list(escopos_sem_itens)
+    for card in cards:
+        itens = [
+            item
+            for paciente in card.get('pacientes') or []
+            for item in paciente.get('itens') or []
+        ]
+        if not itens:
+            escopos.append((
+                str(
+                    (card.get('processo') or {}).get('numero_processo')
+                    or ''
+                ),
+                int(card['cd_remessa']),
+                _money(card['valor_glosado']),
+            ))
+            continue
+        for item in itens:
+            recurso, acato = _tratado_por_tipo_item(item)
+            recursado += recurso
+            acatado += acato
+    recursado_escopos, acatado_escopos = _totais_tratativas_follow_up(
+        session,
+        escopos,
+    )
+    return (
+        _money(recursado + recursado_escopos),
+        _money(acatado + acatado_escopos),
+    )
+
+
 def _totais_tratativas_follow_up(
     session: Session,
     escopos: list[tuple[str, int, Decimal]],
@@ -9497,21 +9573,19 @@ def consultar_follow_up_glosas(  # noqa: PLR0912, PLR0913, PLR0915
                 _money(row[0].valor_glosado),
             )
             for row in todas_rows
-        ] + [
-            (
-                str(
-                    (card.get('processo') or {}).get('numero_processo')
-                    or ''
-                ),
-                int(card['cd_remessa']),
-                _money(card['valor_glosado']),
-            )
-            for card in cards_cogestao
         ]
         (
             valor_total_recursado,
             valor_total_acatado,
-        ) = _totais_tratativas_follow_up(session, escopos_tratativas)
+        ) = _totais_tratativas_cards_follow_up(
+            session,
+            [
+                card
+                for card in cards_cogestao
+                if card.get('cd_remessa') is not None
+            ],
+            escopos_tratativas,
+        )
 
         ids_vinculos_legados = {row[0].id for row in todas_rows}
         identidades_legadas = set()
