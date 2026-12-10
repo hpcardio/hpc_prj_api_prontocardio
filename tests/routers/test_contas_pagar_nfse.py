@@ -549,7 +549,7 @@ def test_historico_respeita_emitidas_desde_e_nao_aparece_em_a_lancar():
 def test_lancada_marca_se_foi_pelo_receita_certa():
     postgres, oracle = _sessoes()
     # login MV, boletos, tabela de importações, importadas
-    postgres.responses.extend([[], [], [True], [{'prestador_cnpj': '33333333000133', 'numero_nfse': '55'}]])
+    postgres.responses.extend([[], [], [True], [{'prestador_cnpj': '33333333000133', 'numero_nfse': '55', 'status': 'importada'}]])
     resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='todas')
 
     por_chave = {i['chave']: i for i in resposta['itens']}
@@ -584,3 +584,71 @@ def test_gestor_ve_falta_boleto_antes_das_lancadas():
 
     assert [i['situacao'] for i in resposta['itens']][0] == 'pendente'
     assert [i['situacao'] for i in resposta['itens']][-1] == 'lancada'
+
+
+# ------------------------------------------------ importação desfeita pelo financeiro
+
+def _desfeita(cnpj='11111111000111', numero='0000123', motivo='Boleto anexado errado; fornecedor vai reenviar', quando='2026-12-10T12:00:00'):
+    return {'prestador_cnpj': cnpj, 'numero_nfse': numero, 'status': 'desfeita', 'desfeita_em': quando,
+            'motivo_desfazer': motivo, 'cd_usuario_mv_desfazer': 'RH000001', 'desfeito_por_nome': 'Financeiro Teste'}
+
+
+def _boleto_ok(cnpj='11111111000111', numero='0000123'):
+    return {'prestador_cnpj': cnpj, 'numero_nfse': numero, 'quantidade': 1, 'soma': Decimal('1400.00'),
+            'primeiro_vencimento': date(2026, 12, 20), 'com_divergencia': False, 'fora_do_prazo': False,
+            'ids': [1], 'enviado_por': ['Ana']}
+
+
+def _com_importacoes(importacoes, boletos=()):
+    postgres, oracle = _sessoes()
+    # login MV, boletos, tabela de importações, importações
+    postgres.responses.extend([[], list(boletos), [True], importacoes])
+    return postgres, oracle
+
+
+def test_importacao_desfeita_notifica_o_setor_com_o_motivo_em_qualquer_filtro():
+    postgres, oracle = _com_importacoes([_desfeita()], boletos=[_boleto_ok()])
+    resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='pendente')
+
+    # Com boleto a nota está "Pronta" e sai de "A lançar", mas o aviso aparece.
+    assert resposta['itens'] == []
+    assert resposta['notificacoes'] == [{
+        'chave': '11111111000111-0000123', 'numero_nfse': '0000123', 'prestador': 'Software SA',
+        'nm_setor': 'TECNOLOGIA DA INFORMACAO', 'pronta': True,
+        'desfeita_em': '2026-12-10T12:00:00', 'desfeita_por': 'Financeiro Teste', 'cd_usuario_mv': 'RH000001',
+        'motivo': 'Boleto anexado errado; fornecedor vai reenviar',
+    }]
+    assert 'motivo_desfazer' in postgres.executions[-1][0]
+
+
+def test_importacao_desfeita_aparece_no_card_da_nota():
+    postgres, oracle = _com_importacoes([_desfeita()], boletos=[_boleto_ok()])
+    resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='pronta')
+
+    item = resposta['itens'][0]
+    assert item['importacao_desfeita']['motivo'] == 'Boleto anexado errado; fornecedor vai reenviar'
+    assert item['lancada_pelo_receita_certa'] is False
+
+
+def test_importada_de_novo_apaga_o_aviso():
+    reimportada = {'prestador_cnpj': '11111111000111', 'numero_nfse': '0000123', 'status': 'importada'}
+    postgres, oracle = _com_importacoes([_desfeita(), reimportada])
+    resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='todas')
+
+    assert resposta['notificacoes'] == []
+    assert all(i['importacao_desfeita'] is None for i in resposta['itens'])
+
+
+def test_aviso_de_outra_oficina_nao_aparece_para_o_setor():
+    postgres, oracle = _sessoes(permitidas=[5])
+    postgres.responses.extend([[], [], [True], [_desfeita()]])
+    resposta = rota.listar_recebidas(_usuario(telas=[rota.TELA_SETOR]), postgres, oracle, situacao='todas')
+
+    assert resposta['notificacoes'] == []
+
+
+def test_nota_lancada_no_mv_nao_gera_aviso_de_importacao_desfeita():
+    postgres, oracle = _com_importacoes([_desfeita(cnpj='33333333000133', numero='55')])
+    resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='todas')
+
+    assert resposta['notificacoes'] == []
