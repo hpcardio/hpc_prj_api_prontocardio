@@ -598,7 +598,7 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
         boletos_por_nota,
     )
     boletos = boletos_por_nota(session, cnpjs)
-    importadas_rc = _importadas_pelo_receita_certa(session)
+    importadas_rc, desfeitas_rc = _importacoes_do_receita_certa(session)
     historico = _historico_mv(oracle)
     lancadores = lancadores_por_fornecedor(historico)
     lancamento_do_documento = {
@@ -621,6 +621,7 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
         return ds, (oficina_mv or {}).get('cd_setor'), ((oficina_mv.get('nm_setor') or ds) if oficina_mv else None)
 
     itens = []
+    notificacoes = []
     for nota in notas:
         cnpj = somente_digitos(nota['prestador_cnpj'])
         empresa = empresas.get(somente_digitos(nota['tomador_cnpj']))
@@ -650,17 +651,25 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
             and resumo_boletos is not None
             and not resumo_boletos['com_divergencia']
         )
+        if cd_oficina is not None and oficina_nota != cd_oficina:
+            continue
+        ds_oficina, setor_nota, nm_setor = nomes_da_oficina(oficina_nota, regra)
+        if cd_setor is not None and setor_nota != cd_setor:
+            continue
+        desfeita = desfeitas_rc.get((cnpj, nota['numero_nfse'])) if situacao_nota == 'pendente' else None
+        if desfeita:
+            # Aviso ao setor em qualquer filtro: o financeiro desfez a importação.
+            notificacoes.append({
+                'chave': f'{cnpj}-{nota["numero_nfse"]}', 'numero_nfse': nota['numero_nfse'],
+                'prestador': nota['prestador_razao_social'], 'nm_setor': nm_setor or ds_oficina,
+                'pronta': pronta, **desfeita,
+            })
         if situacao == 'pronta':
             if not pronta:
                 continue
         elif situacao not in ('todas', situacao_nota) or (situacao == 'pendente' and pronta):
             # Enviada ao financeiro (boleto sem divergência) sai de "A lançar":
             # fica só em "Prontas para o financeiro".
-            continue
-        if cd_oficina is not None and oficina_nota != cd_oficina:
-            continue
-        ds_oficina, setor_nota, nm_setor = nomes_da_oficina(oficina_nota, regra)
-        if cd_setor is not None and setor_nota != cd_setor:
             continue
 
         discriminacao = (nota['discriminacao'] or '').strip()
@@ -701,6 +710,7 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
             } if resumo_boletos else None,
             'pronta': pronta,
             'lancada_pelo_receita_certa': (cnpj, nota['numero_nfse']) in importadas_rc,
+            'importacao_desfeita': desfeita,
         })
 
     if escopo is not None and situacao in ('lancada', 'todas'):
@@ -733,6 +743,7 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
             key=lambda g: (g['cd_oficina'] is not None, g['nm_setor'], g['empresa'] or ''),
         ),
         'itens': itens,
+        'notificacoes': sorted(notificacoes, key=lambda n: n['desfeita_em'] or '', reverse=True),
     }
 
 
@@ -756,27 +767,46 @@ class FiltroFila:
     cd_setor: int | None
 
 
-SQL_IMPORTADAS_RC = text("""
-SELECT prestador_cnpj, numero_nfse
-  FROM api_prontocardio.contas_pagar_importacoes
- WHERE status = 'importada'
+SQL_IMPORTACOES_RC = text("""
+SELECT r.prestador_cnpj, r.numero_nfse, r.status, r.desfeita_em, r.motivo_desfazer,
+       r.cd_usuario_mv_desfazer, d.nome AS desfeito_por_nome
+  FROM api_prontocardio.contas_pagar_importacoes r
+  LEFT JOIN api_prontocardio.usuarios_api d ON d.id = r.desfeita_por
+ WHERE r.status IN ('importada', 'desfeita')
+ ORDER BY r.id
 """)
 
 
-def _importadas_pelo_receita_certa(session: Session) -> set[tuple[str, str]]:
-    """Notas lançadas no MV pela importação do Receita Certa (não direto no MV).
+def _importacoes_do_receita_certa(
+    session: Session,
+) -> tuple[set[tuple[str, str]], dict[tuple[str, str], dict]]:
+    """(importadas, desfeitas) pela importação do Receita Certa.
 
-    Só elas mostram PDF da NFS-e e boleto entre as lançadas.
+    Importadas: lançadas no MV pelo Receita Certa (não direto no MV); só
+    elas mostram PDF da NFS-e e boleto entre as lançadas.
+    Desfeitas: a última importação da nota foi desfeita pelo financeiro;
+    o setor recebe o aviso com o motivo até a nota ser importada de novo.
     """
     existe = session.execute(
         text("SELECT to_regclass('api_prontocardio.contas_pagar_importacoes') IS NOT NULL")
     ).scalar_one_or_none()
     if not existe:
-        return set()
-    return {
-        (linha['prestador_cnpj'], linha['numero_nfse'])
-        for linha in session.execute(SQL_IMPORTADAS_RC).mappings().all()
-    }
+        return set(), {}
+    importadas: set[tuple[str, str]] = set()
+    desfeitas: dict[tuple[str, str], dict] = {}
+    for linha in session.execute(SQL_IMPORTACOES_RC).mappings().all():
+        chave = (linha['prestador_cnpj'], linha['numero_nfse'])
+        if linha['status'] == 'importada':
+            importadas.add(chave)
+            desfeitas.pop(chave, None)
+            continue
+        desfeitas[chave] = {
+            'desfeita_em': linha['desfeita_em'],
+            'desfeita_por': linha['desfeito_por_nome'] or linha['cd_usuario_mv_desfazer'],
+            'cd_usuario_mv': linha['cd_usuario_mv_desfazer'],
+            'motivo': linha['motivo_desfazer'],
+        }
+    return importadas, desfeitas
 
 
 def _itens_do_historico(  # noqa: PLR0913
