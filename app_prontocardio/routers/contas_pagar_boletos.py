@@ -129,7 +129,8 @@ SELECT prestador_cnpj, numero_nfse, count(*) AS quantidade, sum(valor) AS soma,
        bool_or(divergencias <> '[]') AS com_divergencia,
        bool_or(coalesce(fora_do_prazo, false)) AS fora_do_prazo,
        array_agg(id ORDER BY vencimento, id) AS ids,
-       array_agg(DISTINCT enviado_por) AS enviado_por
+       array_agg(DISTINCT enviado_por) AS enviado_por,
+       max(enviado_em) AS ultimo_envio
   FROM api_prontocardio.contas_pagar_boletos
  WHERE prestador_cnpj = ANY(:cnpjs)
  GROUP BY prestador_cnpj, numero_nfse

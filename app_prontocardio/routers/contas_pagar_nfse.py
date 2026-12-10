@@ -621,7 +621,6 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
         return ds, (oficina_mv or {}).get('cd_setor'), ((oficina_mv.get('nm_setor') or ds) if oficina_mv else None)
 
     itens = []
-    notificacoes = []
     for nota in notas:
         cnpj = somente_digitos(nota['prestador_cnpj'])
         empresa = empresas.get(somente_digitos(nota['tomador_cnpj']))
@@ -646,24 +645,19 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
                 lancamento_do_documento.get((cnpj, _chave_documento(nota['numero_nfse'])))
             )}
         resumo_boletos = boletos.get((cnpj, nota['numero_nfse']))
+        desfeita = desfeitas_rc.get((cnpj, nota['numero_nfse'])) if situacao_nota == 'pendente' else None
+        devolvida = devolvida_ao_setor(desfeita, resumo_boletos)
         pronta = (
             situacao_nota == 'pendente'
             and resumo_boletos is not None
             and not resumo_boletos['com_divergencia']
+            and not devolvida
         )
         if cd_oficina is not None and oficina_nota != cd_oficina:
             continue
         ds_oficina, setor_nota, nm_setor = nomes_da_oficina(oficina_nota, regra)
         if cd_setor is not None and setor_nota != cd_setor:
             continue
-        desfeita = desfeitas_rc.get((cnpj, nota['numero_nfse'])) if situacao_nota == 'pendente' else None
-        if desfeita:
-            # Aviso ao setor em qualquer filtro: o financeiro desfez a importação.
-            notificacoes.append({
-                'chave': f'{cnpj}-{nota["numero_nfse"]}', 'numero_nfse': nota['numero_nfse'],
-                'prestador': nota['prestador_razao_social'], 'nm_setor': nm_setor or ds_oficina,
-                'pronta': pronta, **desfeita,
-            })
         if situacao == 'pronta':
             if not pronta:
                 continue
@@ -711,6 +705,7 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
             'pronta': pronta,
             'lancada_pelo_receita_certa': (cnpj, nota['numero_nfse']) in importadas_rc,
             'importacao_desfeita': desfeita,
+            'devolvida': devolvida,
         })
 
     if escopo is not None and situacao in ('lancada', 'todas'):
@@ -743,15 +738,43 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
             key=lambda g: (g['cd_oficina'] is not None, g['nm_setor'], g['empresa'] or ''),
         ),
         'itens': itens,
-        'notificacoes': sorted(notificacoes, key=lambda n: n['desfeita_em'] or '', reverse=True),
     }
 
 
+def _momento(valor) -> datetime | None:
+    if valor is None or isinstance(valor, datetime):
+        return valor
+    try:
+        return datetime.fromisoformat(str(valor).replace('Z', '+00:00'))
+    except ValueError:
+        return None
+
+
+def devolvida_ao_setor(desfeita: dict | None, resumo_boletos: dict | None) -> bool:
+    """O financeiro desfez a importação e o setor ainda não reenviou boleto.
+
+    Volta para "A lançar" do setor (sinalizada) e sai de "Prontas"; um boleto
+    enviado depois do desfazer devolve a nota ao financeiro.
+    """
+    if not desfeita:
+        return False
+    desfeita_em = _momento(desfeita.get('desfeita_em'))
+    ultimo_envio = _momento((resumo_boletos or {}).get('ultimo_envio'))
+    if desfeita_em is None or ultimo_envio is None:
+        return True
+    if (desfeita_em.tzinfo is None) != (ultimo_envio.tzinfo is None):
+        desfeita_em, ultimo_envio = desfeita_em.replace(tzinfo=None), ultimo_envio.replace(tzinfo=None)
+    return ultimo_envio <= desfeita_em
+
+
 def prioridade_na_fila(item: dict) -> int:
-    """0 = a lançar · falta boleto; 1 = boleto divergente; 2 = pronta para o
-    financeiro; 3 = sem setor/cancelada; 4 = já lançada no MV."""
+    """-1 = devolvida pelo financeiro; 0 = a lançar · falta boleto; 1 = boleto
+    divergente; 2 = pronta para o financeiro; 3 = sem setor/cancelada; 4 = já
+    lançada no MV."""
     boletos = item.get('boletos') or {}
     if item['situacao'] == 'pendente':
+        if item.get('devolvida'):
+            return -1
         if not boletos:
             return 0
         return 2 if item.get('pronta') else 1

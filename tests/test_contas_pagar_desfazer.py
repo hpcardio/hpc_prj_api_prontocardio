@@ -309,3 +309,13 @@ def test_alteracoes_feitas_no_mv_aparecem_no_plano():
     plano, _ = _plano(desfazer_alteracoes=[alteracao])
     assert plano['pode_desfazer'] is True  # não bloqueia, mas a tela pede confirmação
     assert plano['alteracoes_no_mv'] == [alteracao]
+
+
+def test_devolvida_ao_setor_aparece_como_pendencia_com_o_motivo():
+    item = {'situacao': 'pendente', 'valor_liquido': Decimal('90'), 'devolvida': True,
+            'importacao_desfeita': {'motivo': 'Boleto errado; o fornecedor vai reenviar'}}
+    boleto = {'divergencias': [], 'fora_do_prazo': False, 'justificativa_atraso': None,
+              'valor': Decimal('90'), 'vencimento': date(2026, 12, 1)}
+    pend = rota._pendencias_da_nota(item, [boleto])
+    assert pend == ['Devolvida ao setor (importação desfeita): Boleto errado; o fornecedor vai reenviar. '
+                    'Aguardando novo boleto do setor.']

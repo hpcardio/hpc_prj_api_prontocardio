@@ -606,49 +606,73 @@ def _com_importacoes(importacoes, boletos=()):
     return postgres, oracle
 
 
-def test_importacao_desfeita_notifica_o_setor_com_o_motivo_em_qualquer_filtro():
+def test_importacao_desfeita_volta_para_a_lancar_do_setor_sinalizada():
     postgres, oracle = _com_importacoes([_desfeita()], boletos=[_boleto_ok()])
     resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='pendente')
 
-    # Com boleto a nota está "Pronta" e sai de "A lançar", mas o aviso aparece.
-    assert resposta['itens'] == []
-    assert resposta['notificacoes'] == [{
-        'chave': '11111111000111-0000123', 'numero_nfse': '0000123', 'prestador': 'Software SA',
-        'nm_setor': 'TECNOLOGIA DA INFORMACAO', 'pronta': True,
+    # Tinha boleto (estaria "Pronta"), mas foi devolvida: volta para "A lançar", em primeiro.
+    item = resposta['itens'][0]
+    assert item['chave'] == '11111111000111-0000123'
+    assert item['devolvida'] is True
+    assert item['pronta'] is False
+    assert item['importacao_desfeita'] == {
         'desfeita_em': '2026-12-10T12:00:00', 'desfeita_por': 'Financeiro Teste', 'cd_usuario_mv': 'RH000001',
         'motivo': 'Boleto anexado errado; fornecedor vai reenviar',
-    }]
+    }
+    assert 'notificacoes' not in resposta
     assert 'motivo_desfazer' in postgres.executions[-1][0]
 
 
-def test_importacao_desfeita_aparece_no_card_da_nota():
+def test_devolvida_nao_aparece_em_prontas():
     postgres, oracle = _com_importacoes([_desfeita()], boletos=[_boleto_ok()])
     resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='pronta')
 
+    assert resposta['itens'] == []
+
+
+def test_boleto_enviado_depois_do_desfazer_devolve_ao_financeiro():
+    novo = {**_boleto_ok(), 'ultimo_envio': datetime(2026, 12, 10, 13, 0)}
+    postgres, oracle = _com_importacoes([_desfeita()], boletos=[novo])
+    resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='pronta')
+
     item = resposta['itens'][0]
-    assert item['importacao_desfeita']['motivo'] == 'Boleto anexado errado; fornecedor vai reenviar'
-    assert item['lancada_pelo_receita_certa'] is False
+    assert item['pronta'] is True
+    assert item['devolvida'] is False
+    assert item['importacao_desfeita']['motivo']  # o histórico segue no card
 
 
-def test_importada_de_novo_apaga_o_aviso():
+def test_boleto_antigo_continua_devolvida():
+    antigo = {**_boleto_ok(), 'ultimo_envio': datetime(2026, 12, 9, 9, 0, tzinfo=timezone.utc)}
+    assert rota.devolvida_ao_setor(_desfeita_info(), antigo) is True
+    assert rota.devolvida_ao_setor(_desfeita_info(), None) is True
+    assert rota.devolvida_ao_setor(None, antigo) is False
+
+
+def _desfeita_info():
+    return {'desfeita_em': datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc), 'motivo': 'x'}
+
+
+def test_importada_de_novo_apaga_a_devolucao():
     reimportada = {'prestador_cnpj': '11111111000111', 'numero_nfse': '0000123', 'status': 'importada'}
     postgres, oracle = _com_importacoes([_desfeita(), reimportada])
     resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='todas')
 
-    assert resposta['notificacoes'] == []
-    assert all(i['importacao_desfeita'] is None for i in resposta['itens'])
+    assert all(i['importacao_desfeita'] is None and i['devolvida'] is False for i in resposta['itens'])
 
 
-def test_aviso_de_outra_oficina_nao_aparece_para_o_setor():
-    postgres, oracle = _sessoes(permitidas=[5])
-    postgres.responses.extend([[], [], [True], [_desfeita()]])
-    resposta = rota.listar_recebidas(_usuario(telas=[rota.TELA_SETOR]), postgres, oracle, situacao='todas')
-
-    assert resposta['notificacoes'] == []
-
-
-def test_nota_lancada_no_mv_nao_gera_aviso_de_importacao_desfeita():
+def test_nota_lancada_no_mv_nao_fica_devolvida():
     postgres, oracle = _com_importacoes([_desfeita(cnpj='33333333000133', numero='55')])
     resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='todas')
 
-    assert resposta['notificacoes'] == []
+    lancada = {i['chave']: i for i in resposta['itens']}['33333333000133-55']
+    assert lancada['devolvida'] is False
+
+
+def test_devolvida_vem_antes_de_falta_boleto():
+    itens = [
+        {'situacao': 'pendente', 'data_emissao': '2026-11-10', 'boletos': None, 'pronta': False},
+        {'situacao': 'pendente', 'data_emissao': '2026-11-01', 'boletos': {'com_divergencia': False},
+         'pronta': False, 'devolvida': True},
+    ]
+    itens.sort(key=rota.prioridade_na_fila)
+    assert itens[0]['devolvida'] is True

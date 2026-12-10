@@ -118,6 +118,10 @@ def _pendencias_da_nota(item: dict, boletos: list[dict]) -> list[str]:
         problemas.append(f'Boletos somam R$ {soma:.2f}; líquido da nota R$ {liquido:.2f}.')
     if item['situacao'] == 'a_classificar':
         problemas.append('Fornecedor sem setor definido.')
+    if item.get('devolvida'):
+        motivo = (item.get('importacao_desfeita') or {}).get('motivo')
+        detalhe = f': {motivo.rstrip(". ")}.' if motivo else '.'
+        problemas.append(f'Devolvida ao setor (importação desfeita){detalhe} Aguardando novo boleto do setor.')
     return list(dict.fromkeys(problemas))
 
 
