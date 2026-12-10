@@ -45,6 +45,9 @@ WITH elegiveis AS (
            i.CD_ITEM_AGENDAMENTO AS cd_item_agendamento,
            CASE WHEN ia.TP_ITEM = 'A' THEN 'consulta'
                 ELSE 'exame' END AS modalidade,
+           TRIM(p.NM_PACIENTE) AS nm_paciente,
+           TRIM(pr.NM_PRESTADOR) AS nm_prestador,
+           TRIM(ia.DS_ITEM_AGENDAMENTO) AS ds_item_agendamento,
            NVL(TRIM(TO_CHAR(p.NR_DDI_CELULAR)), '55') AS ddi,
            TRIM(TO_CHAR(p.NR_DDD_CELULAR)) AS ddd,
            TRIM(TO_CHAR(p.NR_CELULAR)) AS numero
@@ -54,6 +57,8 @@ WITH elegiveis AS (
       JOIN DBAMV.ITEM_AGENDAMENTO ia
         ON ia.CD_ITEM_AGENDAMENTO = i.CD_ITEM_AGENDAMENTO
       JOIN DBAMV.PACIENTE p ON p.CD_PACIENTE = i.CD_PACIENTE
+      LEFT JOIN DBAMV.PRESTADOR pr
+        ON ia.TP_ITEM = 'A' AND pr.CD_PRESTADOR = ac.CD_PRESTADOR
      WHERE i.HR_AGENDA >= :inicio AND i.HR_AGENDA < :fim
        AND i.CD_IT_AGENDA_CENTRAL > :apos
        AND i.CD_IT_AGENDA_PAI IS NULL
@@ -81,7 +86,8 @@ WITH elegiveis AS (
        )
 )
 SELECT cd_it_agenda_central, cd_item_agendamento, modalidade,
-       '+55' || ddd || numero AS celular
+       '+55' || ddd || numero AS celular,
+       nm_paciente, nm_prestador, ds_item_agendamento
   FROM elegiveis
  WHERE ddi = '55'
    AND REGEXP_LIKE(ddd, '^[1-9][1-9]$')
@@ -96,6 +102,9 @@ class FaltaConfirmada(BaseModel):
     cd_item_agendamento: int
     modalidade: Literal['consulta', 'exame']
     celular: str
+    nm_paciente: str | None = None
+    nm_prestador: str | None = None
+    ds_item_agendamento: str | None = None
 
 
 class PaginaFaltasConfirmadas(BaseModel):
