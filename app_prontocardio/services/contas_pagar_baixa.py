@@ -1,7 +1,7 @@
 # ruff: noqa: E501
 """Baixa de parcela no MV por débito em conta, como a tela O_PAG.
 
-Só para títulos importados pelo Receita Certa e só débito em conta
+Qualquer título do Contas a Pagar do MV, só por débito em conta
 (``TP_PAGAMENTO = '5'``); cheque e borderô continuam no Soul MV.
 
 A gravação replica a O_PAG (captura de 16/11/2026, ver
@@ -197,8 +197,8 @@ def simular_baixa(  # noqa: PLR0912, PLR0913, PLR0915 -- uma validação por reg
 ) -> dict:
     """Confere a baixa e monta o que seria gravado. Não grava nada.
 
-    ``cd_con_pag_esperado`` é o título registrado na importação do Receita
-    Certa. Só parcelas desse título podem ser baixadas por aqui.
+    ``cd_con_pag_esperado`` é o título que o operador viu na tela; a parcela
+    precisa continuar nele.
     """
     pendencias: list[str] = []
     avisos: list[str] = []
@@ -216,7 +216,7 @@ def simular_baixa(  # noqa: PLR0912, PLR0913, PLR0915 -- uma validação por reg
     cursor.execute(SQL_ATRIBUI_EMPRESA, {'empresa': empresa})
 
     if int(parcela['cd_con_pag']) != int(cd_con_pag_esperado):
-        pendencias.append('A parcela não é do título importado pelo Receita Certa.')
+        pendencias.append('A parcela não pertence ao título conferido na tela.')
     if (parcela['tp_quitacao'] or '') == 'Q':
         pendencias.append('A parcela já está quitada no MV.')
     if parcela['cd_itcon_pag_estorno'] is not None:
