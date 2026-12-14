@@ -67,6 +67,7 @@ from app_prontocardio.services.payables_boleto import (
 from app_prontocardio.services.payables_mv import read_payables_rows
 from app_prontocardio.services.payables_oficinas import (
     STATUS_DEFINIDA,
+    regra_do_fornecedor,
     somente_digitos,
 )
 
@@ -187,7 +188,7 @@ def _nota_ou_404(session, oracle, usuario, cnpj: str, numero: str) -> dict:
         raise HTTPException(HTTPStatus.NOT_FOUND, 'NFS-e recebida não encontrada.')
     empresa = _empresas_mv(oracle).get(somente_digitos(nota['tomador_cnpj']))
     cd_empresa = int(empresa['cd_multi_empresa']) if empresa else None
-    regra = _regras(session).get((cnpj, cd_empresa)) if cd_empresa is not None else None
+    regra = regra_do_fornecedor(_regras(session), cnpj, cd_empresa)
     cd_oficina = regra['cd_oficina'] if regra and regra['status'] == STATUS_DEFINIDA else None
     if not _gestor(usuario):
         escopo = escopo_da_fila(session, oracle, usuario)

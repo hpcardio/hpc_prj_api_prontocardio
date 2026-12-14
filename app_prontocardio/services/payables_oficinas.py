@@ -157,6 +157,34 @@ def sugerir_regras(
     return regras
 
 
+def raiz_cnpj(cnpj: str) -> str | None:
+    """Raiz (8 primeiros dígitos) de um CNPJ; ``None`` para CPF ou valor inválido."""
+    return cnpj[:8] if len(cnpj) == TAMANHO_CNPJ else None
+
+
+def regra_do_fornecedor(regras: dict, cnpj: str, empresa: int | None) -> dict | None:
+    """Regra do CNPJ na empresa; sem ela, a de outro CNPJ do mesmo grupo (matriz/filial).
+
+    A nota pode vir de uma filial (ex.: laboratório com um CNPJ por unidade)
+    e o MV lançar tudo no cadastro da matriz. A regra do grupo só vale quando
+    todos os CNPJs da mesma raiz com regra nesta empresa estão definidos para
+    a mesma oficina; se o grupo se divide entre setores, a nota fica sem setor.
+    """
+    if empresa is None:
+        return None
+    regra = regras.get((cnpj, empresa))
+    raiz = raiz_cnpj(cnpj)
+    if regra is not None or raiz is None:
+        return regra
+    do_grupo = [r for (outro, emp), r in regras.items() if emp == empresa and raiz_cnpj(outro) == raiz]
+    if not do_grupo or any(r['status'] != STATUS_DEFINIDA or r.get('cd_oficina') is None for r in do_grupo):
+        return None
+    if len({r['cd_oficina'] for r in do_grupo}) != 1:
+        return None
+    base = min(do_grupo, key=lambda r: r['cnpj'])
+    return {**base, 'motivo': f'Mesmo grupo do CNPJ {base["cnpj"]}: {base.get("motivo") or "setor definido"}'}
+
+
 def situacao_da_nota(regra: dict | None, empresa: int | None) -> tuple[str, str]:
     """Situação de uma NFS-e recebida na fila conforme a regra do fornecedor."""
     if empresa is None:

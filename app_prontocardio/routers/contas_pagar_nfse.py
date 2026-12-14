@@ -40,6 +40,8 @@ from app_prontocardio.services.payables_oficinas import (
     MESES_HISTORICO,
     STATUS_A_CLASSIFICAR,
     STATUS_DEFINIDA,
+    raiz_cnpj,
+    regra_do_fornecedor,
     situacao_da_nota,
     somente_digitos,
     sugerir_regras,
@@ -137,7 +139,8 @@ SELECT REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', '') AS cnpj,
   FROM dbamv.ent_serv e
   JOIN dbamv.fornecedor f ON f.cd_fornecedor = e.cd_fornecedor
  WHERE e.dt_entrada >= ADD_MONTHS(TRUNC(SYSDATE), -:meses)
-   AND REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', '') IN :cnpjs
+   AND (REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', '') IN :cnpjs
+        OR SUBSTR(REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', ''), 1, 8) IN :raizes)
 UNION ALL
 SELECT REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', '') AS cnpj,
        c.nr_documento AS nr_documento,
@@ -148,8 +151,9 @@ SELECT REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', '') AS cnpj,
   FROM dbamv.con_pag c
   JOIN dbamv.fornecedor f ON f.cd_fornecedor = c.cd_fornecedor
  WHERE c.dt_lancamento >= ADD_MONTHS(TRUNC(SYSDATE), -:meses)
-   AND REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', '') IN :cnpjs
-""").bindparams(bindparam('cnpjs', expanding=True))
+   AND (REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', '') IN :cnpjs
+        OR SUBSTR(REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', ''), 1, 8) IN :raizes)
+""").bindparams(bindparam('cnpjs', expanding=True), bindparam('raizes', expanding=True))
 
 
 def _oficinas_mv(oracle: Session) -> dict[int, dict]:
@@ -167,27 +171,47 @@ def _chave_documento(valor) -> str:
     return somente_digitos(valor).lstrip('0')
 
 
+def _acumular_lancamento(lancadas: dict, chave: tuple[str, str], linha) -> None:
+    atual = lancadas.setdefault(
+        chave, {'cd_ent_serv': None, 'cd_con_pag': None, 'lancado_por': []}
+    )
+    atual['cd_ent_serv'] = atual['cd_ent_serv'] or linha['cd_ent_serv']
+    atual['cd_con_pag'] = atual['cd_con_pag'] or linha['cd_con_pag']
+    quem = (linha.get('cd_usuario') or '').strip().upper()
+    if quem and quem not in atual['lancado_por']:
+        atual['lancado_por'].append(quem)
+
+
 def _lancadas_mv(oracle: Session, cnpjs: list[str]) -> dict[tuple[str, str], dict]:
-    lancadas: dict[tuple[str, str], dict] = {}
+    """(CNPJ pedido, número do documento) -> lançamento no MV (ENT_SERV/CON_PAG).
+
+    Sem lançamento no próprio CNPJ, vale o de outro CNPJ do mesmo grupo
+    (mesma raiz): a nota de uma filial costuma ser lançada no cadastro da matriz.
+    """
+    exatas: dict[tuple[str, str], dict] = {}
+    do_grupo: dict[tuple[str, str], dict] = {}
     unicos = sorted(set(cnpjs))
     for inicio in range(0, len(unicos), LOTE_IN_ORACLE):
         lote = unicos[inicio:inicio + LOTE_IN_ORACLE]
+        por_raiz: dict[str, list[str]] = {}
+        for cnpj in lote:
+            if raiz_cnpj(cnpj):
+                por_raiz.setdefault(raiz_cnpj(cnpj), []).append(cnpj)
         linhas = read_payables_rows(
             oracle,
             SQL_LANCADAS,
-            {'cnpjs': lote, 'meses': MESES_BUSCA_LANCAMENTO},
+            # Lista vazia quebraria o IN do Oracle: '-' não casa com nenhuma raiz.
+            {'cnpjs': lote, 'raizes': sorted(por_raiz) or ['-'], 'meses': MESES_BUSCA_LANCAMENTO},
         )
+        pedidos = set(lote)
         for linha in linhas:
-            chave = (linha['cnpj'], _chave_documento(linha['nr_documento']))
-            atual = lancadas.setdefault(
-                chave, {'cd_ent_serv': None, 'cd_con_pag': None, 'lancado_por': []}
-            )
-            atual['cd_ent_serv'] = atual['cd_ent_serv'] or linha['cd_ent_serv']
-            atual['cd_con_pag'] = atual['cd_con_pag'] or linha['cd_con_pag']
-            quem = (linha.get('cd_usuario') or '').strip().upper()
-            if quem and quem not in atual['lancado_por']:
-                atual['lancado_por'].append(quem)
-    return lancadas
+            documento = _chave_documento(linha['nr_documento'])
+            if linha['cnpj'] in pedidos:
+                _acumular_lancamento(exatas, (linha['cnpj'], documento), linha)
+            for cnpj in por_raiz.get(raiz_cnpj(linha['cnpj'] or '') or '', ()):
+                if cnpj != linha['cnpj']:
+                    _acumular_lancamento(do_grupo, (cnpj, documento), linha)
+    return {**do_grupo, **exatas}
 
 
 # ---------------------------------------------------------------- PostgreSQL
@@ -625,7 +649,7 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
         cnpj = somente_digitos(nota['prestador_cnpj'])
         empresa = empresas.get(somente_digitos(nota['tomador_cnpj']))
         cd_empresa = int(empresa['cd_multi_empresa']) if empresa else None
-        regra = regras.get((cnpj, cd_empresa)) if cd_empresa is not None else None
+        regra = regra_do_fornecedor(regras, cnpj, cd_empresa)
         status_regra, motivo = situacao_da_nota(regra, cd_empresa)
         mv = lancadas.get((cnpj, _chave_documento(nota['numero_nfse'])))
         status = status_nfse(nota['situacao_xml'], nota['situacao_portal'])
