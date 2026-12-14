@@ -676,3 +676,56 @@ def test_devolvida_vem_antes_de_falta_boleto():
     ]
     itens.sort(key=rota.prioridade_na_fila)
     assert itens[0]['devolvida'] is True
+
+
+def test_nota_da_filial_lancada_no_cadastro_da_matriz_conta_como_lancada():
+    # Laboratório com um CNPJ por unidade: a NFS-e vem da filial e o MV lança na matriz.
+    nota_filial = {**NOTA_TI, 'prestador_cnpj': '77777777000577', 'numero_nfse': '358886'}
+    lancadas = [{'cnpj': '77777777000177', 'nr_documento': '358886', 'cd_ent_serv': 41,
+                 'cd_con_pag': 42, 'cd_usuario': 'rh000001', 'origem': 'ENT_SERV'}]
+    postgres = FakeSession([[True], [nota_filial], REGRAS])
+    oracle = FakeSession([lancadas, [HOSPITAL]])
+
+    resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='todas')
+
+    item = resposta['itens'][0]
+    assert item['situacao'] == 'lancada'
+    assert item['mv']['cd_ent_serv'] == 41
+    assert item['mv']['lancado_por'] == ['RH000001']
+    sql, params = oracle.executions[0]
+    assert 'SUBSTR(REGEXP_REPLACE(f.nr_cgc_cpf' in sql
+    assert params['raizes'] == ['77777777']
+
+
+def test_nota_da_filial_sem_lancamento_herda_o_setor_da_matriz():
+    nota_filial = {**NOTA_TI, 'prestador_cnpj': '11111111000999', 'numero_nfse': '15602'}
+    postgres = FakeSession([[True], [nota_filial], REGRAS])
+    oracle = FakeSession([[], [HOSPITAL]])
+
+    resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='todas')
+
+    item = resposta['itens'][0]
+    assert item['situacao'] == 'pendente'
+    assert item['cd_oficina'] == 2
+    assert item['ds_oficina'] == 'TECNOLOGIA DA INFORMACAO'
+
+
+def test_lancamento_exato_vale_mais_que_o_do_grupo():
+    lancadas = [
+        {'cnpj': '77777777000177', 'nr_documento': '10', 'cd_ent_serv': 1, 'cd_con_pag': None, 'cd_usuario': 'A', 'origem': 'ENT_SERV'},
+        {'cnpj': '77777777000577', 'nr_documento': '10', 'cd_ent_serv': 2, 'cd_con_pag': None, 'cd_usuario': 'B', 'origem': 'ENT_SERV'},
+    ]
+    resultado = rota._lancadas_mv(FakeSession([lancadas]), ['77777777000577', '77777777000177'])
+
+    assert resultado[('77777777000577', '10')]['cd_ent_serv'] == 2
+    assert resultado[('77777777000177', '10')]['cd_ent_serv'] == 1
+
+
+def test_cpf_nao_casa_por_raiz():
+    lancadas = [{'cnpj': '12345678000199', 'nr_documento': '5', 'cd_ent_serv': 1, 'cd_con_pag': None, 'cd_usuario': 'A', 'origem': 'ENT_SERV'}]
+    oracle = FakeSession([lancadas])
+
+    resultado = rota._lancadas_mv(oracle, ['12345678901'])
+
+    assert resultado == {}
+    assert oracle.executions[0][1]['raizes'] == ['-']

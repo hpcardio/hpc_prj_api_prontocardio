@@ -4,6 +4,7 @@ from decimal import Decimal
 from app_prontocardio.services.payables_oficinas import (
     STATUS_A_CLASSIFICAR,
     STATUS_DEFINIDA,
+    regra_do_fornecedor,
     situacao_da_nota,
     sugerir_regras,
 )
@@ -103,3 +104,30 @@ def test_situacao_da_nota():
     assert situacao_da_nota(pendente, 1) == (STATUS_A_CLASSIFICAR, 'dividido')
     assert situacao_da_nota(None, 1)[0] == STATUS_A_CLASSIFICAR
     assert 'não é uma empresa' in situacao_da_nota(definida, None)[1]
+
+
+def _regra(cnpj, oficina, status='definida', empresa=1):
+    return {'cnpj': cnpj, 'cd_multi_empresa': empresa, 'cd_oficina': oficina, 'ds_oficina': f'OF {oficina}',
+            'status': status, 'motivo': '5 de 5'}
+
+
+def test_regra_do_fornecedor_usa_a_do_grupo_quando_todo_o_grupo_vai_para_a_mesma_oficina():
+    regras = {('19378769000176', 1): _regra('19378769000176', 20)}
+    regra = regra_do_fornecedor(regras, '19378769005305', 1)
+
+    assert regra['cd_oficina'] == 20
+    assert regra['motivo'].startswith('Mesmo grupo do CNPJ 19378769000176')
+    # Regra própria vale mais que a do grupo.
+    regras[('19378769005305', 1)] = _regra('19378769005305', 7)
+    assert regra_do_fornecedor(regras, '19378769005305', 1)['cd_oficina'] == 7
+
+
+def test_regra_do_fornecedor_nao_herda_de_grupo_dividido_nem_de_outra_empresa():
+    dividido = {('11111111000111', 1): _regra('11111111000111', 1), ('11111111000222', 1): _regra('11111111000222', 2)}
+    assert regra_do_fornecedor(dividido, '11111111000333', 1) is None
+    a_classificar = {('11111111000111', 1): _regra('11111111000111', None, status='a_classificar')}
+    assert regra_do_fornecedor(a_classificar, '11111111000333', 1) is None
+    outra_empresa = {('11111111000111', 2): _regra('11111111000111', 1, empresa=2)}
+    assert regra_do_fornecedor(outra_empresa, '11111111000333', 1) is None
+    assert regra_do_fornecedor(outra_empresa, '11111111000333', None) is None
+    assert regra_do_fornecedor({}, '12345678901', 1) is None
