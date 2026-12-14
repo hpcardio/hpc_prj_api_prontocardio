@@ -22,13 +22,19 @@ class SessaoFicticia:
                 cd_item_agendamento=201,
                 modalidade='consulta',
                 celular='+5585998765432',
-                nm_paciente='NÃO EXIBIR',
+                nm_paciente='Paciente fictício A',
+                nm_prestador='Médica fictícia A',
+                ds_item_agendamento='Consulta fictícia',
+                nr_cpf='NÃO EXIBIR',
             ),
             dict(
                 cd_it_agenda_central=102,
                 cd_item_agendamento=202,
                 modalidade='exame',
                 celular='+5585987654321',
+                nm_paciente='Paciente fictício B',
+                nm_prestador=None,
+                ds_item_agendamento='Exame fictício',
             ),
         ]
         self.rows = [
@@ -63,7 +69,7 @@ def _cliente(monkeypatch, *, email=G4, perfil='integracao'):
     return TestClient(app)
 
 
-def test_g4_recebe_apenas_campos_publicos_e_navega_paginas(monkeypatch):
+def test_g4_recebe_apenas_campos_da_integracao_e_navega_paginas(monkeypatch):
     cliente = _cliente(monkeypatch)
     resposta = cliente.get(ROTA, params={'limite': 1})
     assert resposta.status_code == HTTPStatus.OK
@@ -75,6 +81,9 @@ def test_g4_recebe_apenas_campos_publicos_e_navega_paginas(monkeypatch):
             'cd_item_agendamento': 201,
             'modalidade': 'consulta',
             'celular': '+5585998765432',
+            'nm_paciente': 'Paciente fictício A',
+            'nm_prestador': 'Médica fictícia A',
+            'ds_item_agendamento': 'Consulta fictícia',
         }
     ]
     segunda = cliente.get(
@@ -86,6 +95,10 @@ def test_g4_recebe_apenas_campos_publicos_e_navega_paginas(monkeypatch):
         },
     ).json()
     assert [item['modalidade'] for item in segunda['itens']] == ['exame']
+    exame = segunda['itens'][0]
+    assert exame['nm_paciente'] == 'Paciente fictício B'
+    assert exame['nm_prestador'] is None
+    assert exame['ds_item_agendamento'] == 'Exame fictício'
     assert segunda['proximo_apos'] is None
 
 
@@ -147,18 +160,24 @@ def test_sql_exclui_desfechos_inaptos_e_distingue_exame_com_prestador():
               CD_ATENDIMENTO, CD_PACIENTE, DT_ATENDIMENTO);
             CREATE TABLE DBAMV.AGENDA_CENTRAL (
               CD_AGENDA_CENTRAL, CD_PRESTADOR, SN_FALTA, SN_ATIVO);
-            CREATE TABLE DBAMV.ITEM_AGENDAMENTO (CD_ITEM_AGENDAMENTO, TP_ITEM);
+            CREATE TABLE DBAMV.ITEM_AGENDAMENTO (
+              CD_ITEM_AGENDAMENTO, TP_ITEM, DS_ITEM_AGENDAMENTO);
+            CREATE TABLE DBAMV.PRESTADOR (CD_PRESTADOR, NM_PRESTADOR);
             CREATE TABLE DBAMV.PACIENTE (
               CD_PACIENTE, NR_DDI_CELULAR, NR_DDD_CELULAR, NR_CELULAR,
-              SN_ATIVO, DT_INATIVO);
+              SN_ATIVO, DT_INATIVO, NM_PACIENTE);
             INSERT INTO DBAMV.AGENDA_CENTRAL VALUES
-              (1,7,'N','S'),(2,8,'S','S'),(3,9,'N','N');
-            INSERT INTO DBAMV.ITEM_AGENDAMENTO VALUES (1,'A'),(2,'I'),(3,'L');
+              (1,7,'N','S'),(2,8,'S','S'),(3,9,'N','N'),(4,NULL,'N','S');
+            INSERT INTO DBAMV.PRESTADOR VALUES (7,'Médica fictícia A');
+            INSERT INTO DBAMV.ITEM_AGENDAMENTO VALUES
+              (1,'A','Consulta fictícia'),
+              (2,'I','Exame fictício'),
+              (3,'L',NULL);
             INSERT INTO DBAMV.PACIENTE VALUES
-              (1,55,85,998765432,'S',NULL),
-              (2,55,85,12345678,'S',NULL),
-              (3,55,85,998765432,'S',NULL),
-              (4,55,85,998765432,'S',NULL);
+              (1,55,85,998765432,'S',NULL,'Paciente fictício A'),
+              (2,55,85,12345678,'S',NULL,'Paciente fictício B'),
+              (3,55,85,998765432,'S',NULL,'Paciente fictício C'),
+              (4,55,85,998765432,'S',NULL,'Paciente fictício D');
             INSERT INTO DBAMV.ATENDIME VALUES
               (201,4,'2026-12-08 12:00'),
               (202,1,'2026-12-10 09:00');
@@ -182,7 +201,8 @@ def test_sql_exclui_desfechos_inaptos_e_distingue_exame_com_prestador():
               (17,1,1,1,'2026-12-08 08:00',NULL,NULL,'N','M',NULL,NULL),
               (18,1,1,1,'2026-12-08 08:00',17,NULL,'N','M',202,NULL),
               (19,1,1,1,'2026-12-08 08:00',NULL,'P','N','M',NULL,NULL),
-              (20,2,1,1,'2026-12-08 08:00',NULL,NULL,'N','M',NULL,NULL);
+              (20,2,1,1,'2026-12-08 08:00',NULL,NULL,'N','M',NULL,NULL),
+              (21,1,4,1,'2026-12-08 08:00',NULL,'F','N','M',NULL,NULL);
         """)
         consulta = str(faltosos_integracao.CONSULTA).replace(
             'FETCH FIRST :busca ROWS ONLY', 'LIMIT :busca'
@@ -197,10 +217,19 @@ def test_sql_exclui_desfechos_inaptos_e_distingue_exame_com_prestador():
                 'busca': 100,
             },
         ).fetchall()
-        assert rows == [
+        assert [row[:4] for row in rows] == [
             (1, 1, 'consulta', '+5585998765432'),
             (2, 2, 'exame', '+5585998765432'),
             (3, 3, 'exame', '+5585998765432'),
             (4, 1, 'consulta', '+5585998765432'),
             (20, 2, 'exame', '+5585998765432'),
+            (21, 1, 'consulta', '+5585998765432'),
         ]
+        assert rows[0][4:] == (
+            'Paciente fictício A', 'Médica fictícia A', 'Consulta fictícia'
+        )
+        assert rows[1][4:] == ('Paciente fictício A', None, 'Exame fictício')
+        assert rows[2][4:] == ('Paciente fictício A', None, None)
+        assert rows[-1][4:] == (
+            'Paciente fictício A', None, 'Consulta fictícia'
+        )
