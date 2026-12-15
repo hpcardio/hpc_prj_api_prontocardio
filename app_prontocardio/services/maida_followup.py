@@ -72,16 +72,18 @@ def match_maida_items(demonstrativos, oracle_items, brasindice=None):
 
 
 def unique_document_lines(rows, *, scope=()):
-    """Count a physical Maida document line once across the two lot filters.
+    """Count a physical Maida document line once, however often it was loaded.
 
-    Require document/sheet/line provenance and identical business values;
-    equal amounts alone never establish a duplicate.
+    The portal lists the same lot statement under several document ids, and
+    under both lot filters. A line is the same when lot, sheet, line number
+    and every business value match; equal amounts alone never establish a
+    duplicate. Without a lot number, only the document id identifies it.
     """
     seen = set()
     origins = {'lote_glosa_recursado', 'lote_glosa_nao_recursado'}
     provenance = ('documento_maida_id', 'aba_maida', 'linha_maida')
-    fields = provenance + (
-        'numero_lote', 'numero_guia_senha', 'codigo_servico',
+    fields = (
+        'aba_maida', 'linha_maida', 'numero_guia_senha', 'codigo_servico',
         'codigo_glosa', 'data_realizacao', 'referencia',
         'valor_processado', 'valor_glosa', 'valor_liberado',
         'quantidade_executada',
@@ -92,7 +94,9 @@ def unique_document_lines(rows, *, scope=()):
         ):
             yield row
             continue
-        identity = tuple(row.get(field) for field in scope + fields)
+        lot = key(row.get('numero_lote'))
+        source = ('lot', lot) if lot else ('doc', row['documento_maida_id'])
+        identity = (source, *(row.get(field) for field in scope + fields))
         if identity not in seen:
             seen.add(identity)
             yield row
