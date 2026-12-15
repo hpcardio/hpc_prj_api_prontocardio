@@ -426,17 +426,18 @@ def test_titulos_exportacao_respeita_limite_oracle():
     _, params = oracle.executions[0]
     assert len(params['codigos_fornecedor']) == 1000
 
-    oracle = FakeSession([[]])
+    oracle = FakeSession([[], [], []])
     assert (
         contas_pagar._consultar_titulos_oracle(oracle, list(range(1001))) == []
     )
-    # More than 1000: a single scan without any IN list (no block rescans).
-    assert len(oracle.executions) == 1
-    sql, params = oracle.executions[0]
-    assert 'codigos_fornecedor' not in params
-    assert 'referencias_sem_cadastro' not in params
-    assert ':codigos_fornecedor' not in sql
-    assert ':referencias_sem_cadastro' not in sql
+    # More than 1000: titles, payments and agreements, one scan each and
+    # without any IN list (no block rescans).
+    assert len(oracle.executions) == 3
+    for sql, params in oracle.executions:
+        assert 'codigos_fornecedor' not in params
+        assert 'referencias_sem_cadastro' not in params
+        assert ':codigos_fornecedor' not in sql
+        assert ':referencias_sem_cadastro' not in sql
 
 
 def test_exportacao_ampla_filtra_fornecedores_em_python_com_sem_cadastro():
@@ -450,6 +451,14 @@ def test_exportacao_ampla_filtra_fornecedores_em_python_com_sem_cadastro():
         _linha_titulo(None, 52, referencia='nome:ACME'),
         _linha_titulo(None, 53, referencia='nome:OUTRO'),  # not requested
         _linha_titulo(7, None),  # no installment key: skipped
+    ], [
+        {'codigo_parcela_pk': 50, 'valor_pago': Decimal('300'),
+         'pagamentos_mv': '2026-06-09=300.00'},
+        {'codigo_parcela_pk': 51, 'valor_pago': Decimal('1'),
+         'pagamentos_mv': None},
+    ], [
+        {'cd_itcon_pag': 52, 'vencimento_original': datetime(2026, 4, 10),
+         'data_acordo': datetime(2026, 11, 12, 9, 30), 'parcela_nova': 1},
     ]])
 
     titulos = contas_pagar._consultar_titulos_oracle(
@@ -460,6 +469,18 @@ def test_exportacao_ampla_filtra_fornecedores_em_python_com_sem_cadastro():
     assert [t['codigo_parcela'] for t in titulos] == [50, 52]
     assert titulos[1]['codigo_fornecedor'] == sem_cadastro
     assert titulos[1]['sem_cadastro'] is True
+    # Pagamentos e acordos, lidos à parte, entram na parcela certa.
+    assert titulos[0]['valor_honrado_oracle'] == Decimal('300.00')
+    assert titulos[0]['pagamentos_mv'] == [
+        {'data': '2026-06-09', 'valor': '300.00'}
+    ]
+    assert titulos[0]['data_vencimento_original'] is None
+    assert titulos[0]['acordo_parcela_nova'] is False
+    assert titulos[1]['valor_honrado_oracle'] == Decimal('0.00')
+    assert titulos[1]['pagamentos_mv'] == []
+    assert titulos[1]['data_vencimento_original'] == date(2026, 4, 10)
+    assert titulos[1]['data_acordo'] == date(2026, 11, 12)
+    assert titulos[1]['acordo_parcela_nova'] is True
     _, params = oracle.executions[0]
     assert params == {
         'data_inicio': date(2026, 1, 1),
@@ -471,7 +492,7 @@ def test_exportacao_ampla_filtra_fornecedores_em_python_com_sem_cadastro():
     }
 
 
-def test_consulta_sem_filtro_de_fornecedor_so_remove_o_where_de_fornecedor():
+def test_exportacao_completa_divide_a_consulta_de_titulos_em_tres():
     filtrada = contas_pagar.ORACLE_TITULOS_QUERY.text
     todos = contas_pagar.ORACLE_TITULOS_TODOS_QUERY.text
     inicio = filtrada.index(contas_pagar._FILTRO_FORNECEDORES_TITULOS)
@@ -482,13 +503,27 @@ def test_consulta_sem_filtro_de_fornecedor_so_remove_o_where_de_fornecedor():
         f'        OR ({contas_pagar.REFERENCIA_SEM_CADASTRO_SQL})'
         ' IN :referencias_sem_cadastro\n'
     )
-    assert filtrada[:inicio] + filtrada[fim:] == todos
     for trecho in (
         ':incluir_pagos', ':data_inicio', ':data_fim', ':classificacao',
-        ':excluir_provisoes_oc', 'LEFT JOIN pagamentos pg',
-        'ORDER BY p.codigo_fornecedor',
+        ':excluir_provisoes_oc',
     ):
         assert trecho in todos
+    # Pagamentos e acordos saem da consulta pesada (limite de 20 s no MV).
+    for trecho in (
+        'pagamentos_distintos', 'pg.', 'acordos', 'a.vencimento_original',
+        'historico_prorrogacao', 'ORDER BY p.codigo_fornecedor',
+    ):
+        assert trecho not in todos
+    # As outras duas leem os mesmos blocos da consulta filtrada.
+    pagamentos = contas_pagar.ORACLE_PAGAMENTOS_TODOS_QUERY.text
+    blocos = filtrada[
+        filtrada.index('pagamentos_distintos AS ('):
+        filtrada.index('parcelas AS (\n')
+    ].rstrip().rstrip(',')
+    assert blocos in pagamentos
+    assert contas_pagar.ACORDOS_CTE in (
+        contas_pagar.ORACLE_ACORDOS_TODOS_QUERY.text
+    )
 
 
 def test_total_ate_hoje_inclui_hoje_exclui_futuro_e_desconta_pagamentos(
@@ -617,7 +652,9 @@ def test_consulta_de_titulos_le_a_data_de_cada_pagamento():
     assert 'MAX(me.ds_multi_empresa) AS empresa' in sql
     # Exportação completa (sem filtro de fornecedor): mesmos campos.
     todos = contas_pagar.ORACLE_TITULOS_TODOS_QUERY.text
-    assert 'pg.pagamentos_mv' in todos
+    assert 'AS pagamentos_mv' in (
+        contas_pagar.ORACLE_PAGAMENTOS_TODOS_QUERY.text
+    )
     assert 'LEFT JOIN dbamv.CON_PAG cp' in todos
     # Processo (por empresa) e conta contábil do título, como na M_CONPAG_RES.
     for trecho in ('MAX(pr.ds_processo) AS processo',
