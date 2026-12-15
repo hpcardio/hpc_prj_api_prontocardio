@@ -1,7 +1,7 @@
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import wraps
 from http import HTTPStatus
 from typing import Annotated, Literal
@@ -6523,6 +6523,42 @@ def _aplicar_tratativas_item_demonstrativo(
     )
 
 
+def _repartir_proporcional(
+    glosas: list[Decimal], total: Decimal
+) -> list[Decimal]:
+    """Reparte ``total`` entre as linhas na proporção da glosa de cada uma.
+
+    Cada parte é arredondada para baixo e os centavos que sobram vão para
+    as linhas com o maior resto, se ainda tiverem glosa livre: a soma é o
+    total exato, nenhuma parte passa da glosa da linha e nenhuma fica
+    negativa (o arredondamento para cima de partes de 0,006 dava 0,01 a
+    cada linha e -0,01 à última).
+    """
+    soma_glosas = sum(glosas, Decimal('0.00'))
+    if soma_glosas <= 0 or total <= 0:
+        return [Decimal('0.00') for _ in glosas]
+    exatas = [total * glosa / soma_glosas for glosa in glosas]
+    partes = [
+        min(glosa, exata.quantize(CENTAVOS, rounding=ROUND_DOWN))
+        for glosa, exata in zip(glosas, exatas)
+    ]
+    # Maiores restos primeiro (empate: ordem das linhas).
+    ordem = sorted(
+        range(len(glosas)), key=lambda i: (-(exatas[i] - partes[i]), i)
+    )
+    sobra = total - sum(partes, Decimal('0.00'))
+    while sobra > 0:
+        livres = [i for i in ordem if partes[i] < glosas[i]]
+        if not livres:
+            break
+        for indice in livres:
+            if sobra <= 0:
+                break
+            partes[indice] += CENTAVOS
+            sobra -= CENTAVOS
+    return partes
+
+
 def _distribuir_tratativas_itens_demonstrativo(
     itens: list[tuple[dict, list[RegistroGlosa]]],
 ) -> None:
@@ -6556,7 +6592,10 @@ def _distribuir_tratativas_itens_demonstrativo(
                 and _money(item['valor_glosa'])
                 == _money(registro.valor_recursado)
             ]
-            if len(candidatos) == 1:
+            # Várias linhas com a mesma glosa (o mesmo item em linhas
+            # repetidas do demonstrativo): a tratativa vale uma linha inteira,
+            # a primeira ainda livre, em vez de ser repartida em centavos.
+            if candidatos:
                 indice = candidatos[0]
                 atribuicoes_exatas[indice].append(registro)
                 indices_atribuidos.add(indice)
@@ -6601,28 +6640,16 @@ def _distribuir_tratativas_itens_demonstrativo(
             max(valor_tratado_grupo, Decimal('0.00')),
             total_glosado_grupo,
         )
-        valor_restante = total_distribuir
-        for indice, (item, registros_item) in enumerate(grupo):
-            valor_glosa_item = _money(item['valor_glosa'])
-            if total_glosado_grupo <= 0:
-                valor_item = Decimal('0.00')
-            elif indice == len(grupo) - 1:
-                valor_item = min(valor_glosa_item, valor_restante)
-            else:
-                valor_item = min(
-                    valor_glosa_item,
-                    _money(
-                        total_distribuir
-                        * valor_glosa_item
-                        / total_glosado_grupo
-                    ),
-                )
+        valores = _repartir_proporcional(
+            [_money(item['valor_glosa']) for item, _ in grupo],
+            total_distribuir,
+        )
+        for (item, registros_item), valor_item in zip(grupo, valores):
             _aplicar_tratativas_item_demonstrativo(
                 item,
                 registros_item,
                 valor_tratado=valor_item,
             )
-            valor_restante -= valor_item
 
 
 def _tratativas_demonstrativo_por_item(

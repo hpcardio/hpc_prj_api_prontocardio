@@ -787,6 +787,78 @@ def test_atribui_recurso_exato_apenas_a_linha_com_mesma_glosa():
     )
 
 
+def test_recurso_de_uma_linha_entre_linhas_iguais_vale_a_linha_inteira():
+    # O mesmo item em 5 linhas do demonstrativo, cada uma com glosa de 0,03,
+    # e um recurso de 0,03 sem vínculo com a linha: antes virava 0,01 em
+    # quatro linhas e -0,01 na quinta; o modal mostrava 0,03.
+    pendente = SimpleNamespace(
+        id=1,
+        sn_ativo='true',
+        status_tratativa='pendente',
+        valor_recursado=None,
+    )
+    recurso = SimpleNamespace(
+        id=2,
+        sn_ativo='true',
+        status_tratativa='recurso',
+        valor_recursado=Decimal('0.03'),
+    )
+    registros = [pendente, recurso]
+    itens = [({'valor_glosa': Decimal('0.03')}, registros) for _ in range(5)]
+
+    financeiro._distribuir_tratativas_itens_demonstrativo(itens)
+
+    tratados = [item['valor_total_tratado'] for item, _ in itens]
+    assert tratados == [Decimal('0.03')] + [Decimal('0.00')] * 4
+    assert itens[0][0]['registro_recusa'] is recurso
+    assert all(item['registro_recusa'] is None for item, _ in itens[1:])
+    assert all(
+        item['valor_pendente'] == Decimal('0.03') for item, _ in itens[1:]
+    )
+
+
+def test_recurso_e_acato_de_linhas_iguais_ocupam_linhas_diferentes():
+    recurso = SimpleNamespace(
+        id=1,
+        sn_ativo='true',
+        status_tratativa='recurso',
+        valor_recursado=Decimal('0.03'),
+    )
+    acato = SimpleNamespace(
+        id=2,
+        sn_ativo='true',
+        status_tratativa='acato',
+        valor_recursado=Decimal('0.03'),
+    )
+    registros = [recurso, acato]
+    itens = [({'valor_glosa': Decimal('0.03')}, registros) for _ in range(3)]
+
+    financeiro._distribuir_tratativas_itens_demonstrativo(itens)
+
+    assert [item['valor_total_tratado'] for item, _ in itens] == [
+        Decimal('0.03'),
+        Decimal('0.03'),
+        Decimal('0.00'),
+    ]
+    assert itens[0][0]['registro_recusa'] is recurso
+    assert itens[1][0]['registro_acato'] is acato
+    assert itens[2][0]['registro_glosa'] is None
+
+
+def test_reparticao_proporcional_nunca_fica_negativa_nem_passa_do_total():
+    assert financeiro._repartir_proporcional(
+        [Decimal('0.03')] * 5, Decimal('0.03')
+    ) == [Decimal('0.01')] * 3 + [Decimal('0.00')] * 2
+    partes = financeiro._repartir_proporcional(
+        [Decimal('0.03')] * 5, Decimal('0.07')
+    )
+    assert sum(partes) == Decimal('0.07')
+    assert all(Decimal('0.00') <= p <= Decimal('0.03') for p in partes)
+    assert financeiro._repartir_proporcional(
+        [Decimal('1.00')], Decimal('5.00')
+    ) == [Decimal('1.00')]
+
+
 def test_tratativa_conciliada_participa_do_detalhamento_demonstrativo(
     session,
     usuario_teste,
