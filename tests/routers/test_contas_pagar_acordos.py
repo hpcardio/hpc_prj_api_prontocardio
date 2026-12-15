@@ -141,3 +141,18 @@ def test_consultas_identificam_acordo_pelo_historico_e_pelo_parcelamento():
     assert 'p.vencimento_original,\n       p.data_acordo' in (
         contas_pagar.ORACLE_TITULOS_QUERY.text
     )
+
+
+def test_parcela_que_ja_existia_na_conta_nao_herda_o_acordo():
+    """Conta 97401: a parcela 1, paga, herdava o acordo das parcelas 2 e 3."""
+    sql = contas_pagar.ACORDOS_CTE
+    # Só parcelas criadas a partir do dia do parcelamento, depois da origem.
+    assert 'i.cd_itcon_pag > r.cd_itcon_pag' in sql
+    assert 'i.cd_itcon_pag > u.cd_itcon_pag' in sql
+    assert 'ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING' in sql
+    # Redução anterior à renegociação (imposto, rateio) não é parcelamento.
+    assert 'l.dt_atualizacao >= TRUNC(a.data_acordo)' in sql
+    # Acerto de centavos não cria parcela nova.
+    assert sql.count('> 1\n),\nultima_parcela_anterior AS (') == 1
+    # A união usa a parcela, nunca mais a conta inteira.
+    assert 'ap.cd_con_pag = i.cd_con_pag' not in sql
