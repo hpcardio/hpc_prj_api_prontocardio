@@ -6652,6 +6652,75 @@ def _distribuir_tratativas_itens_demonstrativo(
             )
 
 
+def _tratativas_linhas_relatorio(
+    rows: list[Mapping],
+    tratativas_por_item: dict[tuple, list[RegistroGlosa]],
+) -> list[dict]:
+    """Tratativa de cada linha do relatório, como no detalhe do paciente.
+
+    O relatório pode ligar duas linhas do mesmo serviço a um só lançamento,
+    enquanto as tratativas foram gravadas no lançamento de cada uma. Buscar só
+    pelo lançamento repetia uma tratativa e perdia a outra. As linhas do mesmo
+    serviço, conta e motivo dividem as tratativas do lançamento delas e as do
+    mesmo serviço que nenhuma linha alcança.
+    """
+    por_lancamento: dict[tuple, dict[int, RegistroGlosa]] = defaultdict(dict)
+    for chave, registros in tratativas_por_item.items():
+        for registro in registros:
+            por_lancamento[chave[:5]][registro.id] = registro
+
+    def chave_lancamento(row: Mapping) -> tuple:
+        return (
+            str(row['numero_processo'] or '').strip().casefold(),
+            int(row['cd_remessa']),
+            int(row['cd_atendimento'] or 0),
+            int(row['conta']),
+            row['cd_lancamento'],
+        )
+
+    alcancados = {chave_lancamento(row) for row in rows}
+    sem_linha: dict[tuple, dict[int, RegistroGlosa]] = defaultdict(dict)
+    for chave, registros in por_lancamento.items():
+        if chave in alcancados:
+            continue
+        for registro in registros.values():
+            servico = str(registro.procedimento or '').strip()
+            if servico:
+                sem_linha[(*chave[:4], servico)][registro.id] = registro
+
+    grupos: dict[tuple, list[int]] = defaultdict(list)
+    for indice, row in enumerate(rows):
+        servico = str(row['cd_pro_fat'] or '').strip()
+        grupos[(
+            *chave_lancamento(row)[:4],
+            # Sem código de serviço, a linha só divide com o seu lançamento.
+            servico or ('lancamento', row['cd_lancamento']),
+            str(row['codigo_glosa'] or '').strip(),
+        )].append(indice)
+
+    resultado: list[dict] = [{} for _ in rows]
+    for (*conta, servico, codigo_glosa), indices in grupos.items():
+        registros: dict[int, RegistroGlosa] = {}
+        for indice in indices:
+            registros.update(
+                por_lancamento.get(chave_lancamento(rows[indice]), {})
+            )
+        registros.update(sem_linha.get((*conta, servico), {}))
+        do_grupo = [
+            registro
+            for _, registro in sorted(registros.items())
+            if not codigo_glosa or registro.motivo_glosa == codigo_glosa
+        ]
+        itens = []
+        for indice in indices:
+            resultado[indice]['valor_glosa'] = _money(
+                rows[indice]['valor_glosa']
+            )
+            itens.append((resultado[indice], do_grupo))
+        _distribuir_tratativas_itens_demonstrativo(itens)
+    return resultado
+
+
 def _tratativas_demonstrativo_por_item(
     session: Session,
     codigos_remessa: set[int],
@@ -7705,7 +7774,13 @@ def _cards_relatorios_follow_up(  # noqa: PLR0912, PLR0913, PLR0915
         session,
         {int(row['cd_remessa']) for row in rows},
     )
-    for row in rows:
+    # O mart preserva todos os cruzamentos relatório/HPC/demonstrativo, mas o
+    # Follow-Up deve apresentar somente itens efetivamente glosados.
+    rows = [row for row in rows if _money(row['valor_glosa']) > 0]
+    tratativas_linhas = _tratativas_linhas_relatorio(
+        rows, tratativas_por_item
+    )
+    for row, tratativa_linha in zip(rows, tratativas_linhas):
         codigo_remessa = int(row['cd_remessa'])
         numero_processo = str(row['numero_processo'] or '').strip()
         nome_paciente = str(
@@ -7764,10 +7839,6 @@ def _cards_relatorios_follow_up(  # noqa: PLR0912, PLR0913, PLR0915
             else valor_item
         )
         valor_glosa = _money(row['valor_glosa'])
-        # O mart preserva todos os cruzamentos relatório/HPC/demonstrativo,
-        # mas o Follow-Up deve apresentar somente itens efetivamente glosados.
-        if valor_glosa <= 0:
-            continue
         valor_liberado = _money(
             row['valor_liberado']
             if row['valor_liberado'] is not None
@@ -7855,21 +7926,7 @@ def _cards_relatorios_follow_up(  # noqa: PLR0912, PLR0913, PLR0915
             'registro_recusa': None,
             'registro_acato': None,
         }
-        chave_tratativa = (
-            numero_processo.casefold(),
-            codigo_remessa,
-            atendimento,
-            conta,
-            row['cd_lancamento'],
-        )
-        registros_item = tratativas_por_item.get(chave_tratativa, [])
-        if codigo_glosa:
-            registros_item = [
-                registro
-                for registro in registros_item
-                if registro.motivo_glosa == codigo_glosa
-            ]
-        _aplicar_tratativas_item_demonstrativo(item, registros_item)
+        item.update(tratativa_linha)
         chave_card = (numero_processo.casefold(), codigo_remessa)
         card = cards_map.setdefault(
             chave_card,
