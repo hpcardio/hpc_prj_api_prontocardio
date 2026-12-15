@@ -660,6 +660,57 @@ class OracleComContaFake:
         return SimpleNamespace(cd_con_cor=7)
 
 
+def test_pdf_do_recurso_respeita_os_filtros_da_tela(
+    monkeypatch,
+    usuario_teste,
+):
+    def card(cd_remessa, cd_atendimento):
+        return {
+            'cd_remessa': cd_remessa,
+            'processo': {'numero_processo': 'PROC-12/2026'},
+            'pacientes': [{
+                'itens': [{
+                    'cd_atendimento': cd_atendimento,
+                    'tp_atendimento': 'Internação',
+                }],
+            }],
+        }
+
+    consultas, no_pdf = [], []
+
+    def consultar(**kwargs):
+        consultas.append(kwargs)
+        return {'cards': [card(1, 10), card(2, 20)]}
+
+    monkeypatch.setattr(financeiro, 'consultar_follow_up_glosas', consultar)
+    monkeypatch.setattr(
+        financeiro,
+        'gerar_pdf_recurso_glosa',
+        lambda cards, **_kwargs: no_pdf.extend(cards) or b'%PDF',
+    )
+    monkeypatch.setattr(
+        financeiro, 'cnpj_recurso_convenio', lambda *_args: ''
+    )
+
+    response = financeiro.gerar_pdf_recurso_follow_up(
+        usuario_atual=usuario_teste,
+        session=object(),
+        session_oracle=object(),
+        processo_original='PROC-12/2026',
+        numero_protocolo='6913698',
+        cd_atendimento=20,
+        tipo_atendimento='Internação',
+    )
+
+    assert consultas[0]['numero_protocolo'] == '6913698'
+    assert consultas[0]['cd_atendimento'] == 20  # noqa: PLR2004
+    # A consulta devolve também a remessa de outro atendimento.
+    assert [item['cd_remessa'] for item in no_pdf] == [2]
+    assert 'recurso-glosa-PROC-12-2026-filtrado.pdf' in (
+        response.headers['content-disposition']
+    )
+
+
 def test_endpoint_gera_pdf_consolidado_por_processo(
     monkeypatch,
     usuario_teste,
