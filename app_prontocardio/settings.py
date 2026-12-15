@@ -91,6 +91,8 @@ class Settings(BaseSettings):
     AGENDAMENTO_PERFIS_PERMITIDOS: str = ''
     AGENDAMENTO_TELAS_PERMITIDAS: str = ''
     RASTREIO_AGENDAMENTO_AUTOMATICO_HABILITADO: bool = False
+    C3_URL: str = 'https://c3.hospitalprontocardio.com.br'
+    C3_PRONTOAGENDA_CHAVE: SecretStr | None = None
     COOKIE_SECURE: bool = False
     EVOLUCAO_MV_WRITE_ENABLED: bool = False
     CENTRAL_MV_WRITE_ENABLED: bool = False

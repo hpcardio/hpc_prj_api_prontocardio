@@ -19,6 +19,7 @@ from app_prontocardio.routers import (
     autenticacao,
     biq,
     biq_admissoes_eletivas,
+    c3_prontoagenda,
     biq_conferencia_nfs,
     central_atendimento,
     contas_pagar,
@@ -194,6 +195,7 @@ app.include_router(agenda_medica.router)
 app.include_router(pronto_escala.router)
 app.include_router(evolucoes.router)
 app.include_router(operacional.router)
+app.include_router(c3_prontoagenda.router)
 app.include_router(faltosos.router)
 app.include_router(faltosos_integracao.router)
 app.include_router(rastreio_prescricoes.router)
