@@ -10406,6 +10406,39 @@ def salvar_processo_recurso(
     return cadastro
 
 
+def _restringir_cards_pdf_recurso(
+    cards: list[dict],
+    cd_atendimento: int | None,
+    tipo_atendimento: str | None,
+) -> list[dict]:
+    """Mantém no PDF só os itens do atendimento e do tipo filtrados.
+
+    Com o processo informado, a consulta completa o card com as outras
+    remessas do processo e não aplica esses dois filtros a elas.
+    """
+    termo_tipo = str(tipo_atendimento or '').strip().casefold()
+    if cd_atendimento is None and not termo_tipo:
+        return cards
+
+    def atende(item: dict) -> bool:
+        tipo = item.get('tp_atendimento')
+        return (
+            cd_atendimento is None
+            or int(item.get('cd_atendimento') or 0) == cd_atendimento
+        ) and termo_tipo in str(getattr(tipo, 'value', tipo) or '').casefold()
+
+    resultado = []
+    for card in cards:
+        pacientes = []
+        for paciente in card.get('pacientes') or []:
+            itens = [i for i in paciente.get('itens') or [] if atende(i)]
+            if itens:
+                pacientes.append({**paciente, 'itens': itens})
+        if pacientes:
+            resultado.append({**card, 'pacientes': pacientes})
+    return resultado
+
+
 @router.get(
     '/conciliacao-faturamento/glosas-pendentes/recurso.pdf',
     status_code=HTTPStatus.OK,
@@ -10416,27 +10449,40 @@ def gerar_pdf_recurso_follow_up(  # noqa: PLR0913
     session_oracle: Session = Depends(get_session_oracle),
     processo_original: str = Query(min_length=1, max_length=100),
     download: bool = True,
+    cd_remessa: Annotated[int | None, Query(ge=1)] = None,
+    numero_protocolo: Annotated[str | None, Query(max_length=100)] = None,
+    paciente: Annotated[str | None, Query(max_length=150)] = None,
+    cd_atendimento: Annotated[int | None, Query(ge=1)] = None,
+    tipo_atendimento: Annotated[str | None, Query(max_length=50)] = None,
+    nr_guia: Annotated[str | None, Query(max_length=100)] = None,
+    numero_lote: Annotated[str | None, Query(max_length=100)] = None,
 ):
     processo_normalizado = processo_original.strip()
+    # Os mesmos filtros da tela: o PDF traz só o que ela está mostrando.
+    filtros = {
+        'cd_remessa': cd_remessa,
+        'numero_protocolo': numero_protocolo,
+        'paciente': paciente,
+        'cd_atendimento': cd_atendimento,
+        'tipo_atendimento': tipo_atendimento,
+        'nr_guia': nr_guia,
+        'numero_lote': numero_lote,
+    }
     resultado = consultar_follow_up_glosas(
         usuario_atual=usuario_atual,
         session=session,
         session_oracle=session_oracle,
         q=None,
         numero_nfse=None,
-        cd_remessa=None,
         convenio=None,
         processo_original=processo_normalizado,
         processo_recurso=None,
-        numero_protocolo=None,
-        paciente=None,
-        cd_atendimento=None,
-        tipo_atendimento=None,
         limit=100,
         offset=0,
         conciliacao_remessa_id=None,
         incluir_detalhes=True,
         agrupar_por_processo=True,
+        **filtros,
     )
     cards_processo = [
         item
@@ -10446,6 +10492,9 @@ def gerar_pdf_recurso_follow_up(  # noqa: PLR0913
         ).strip().casefold()
         == processo_normalizado.casefold()
     ]
+    cards_processo = _restringir_cards_pdf_recurso(
+        cards_processo, cd_atendimento, tipo_atendimento
+    )
     if not cards_processo:
         raise HTTPException(
             status_code=HTTPStatus.NOT_FOUND,
@@ -10468,7 +10517,8 @@ def gerar_pdf_recurso_follow_up(  # noqa: PLR0913
         caractere if caractere.isalnum() else '-'
         for caractere in processo_normalizado
     ).strip('-')
-    nome_arquivo = f'recurso-glosa-{processo_arquivo}.pdf'
+    sufixo = '-filtrado' if any(filtros.values()) else ''
+    nome_arquivo = f'recurso-glosa-{processo_arquivo}{sufixo}.pdf'
     disposicao = 'attachment' if download else 'inline'
     return Response(
         content=conteudo,
