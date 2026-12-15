@@ -64,10 +64,25 @@ oracle_readonly_engine = create_engine(
     max_overflow=settings.ORACLE_READONLY_MAX_OVERFLOW,
 )
 
+# A rede derruba, sem avisar, conexões ociosas com o PostgreSQL. Sem estes
+# limites, o pre-ping de uma conexão morta espera o TCP desistir (cerca de
+# 15 minutos) e a tela estoura o tempo limite. O keepalive mantém a conexão
+# viva; o tcp_user_timeout descarta a morta em segundos e o pool abre outra.
+# Não limitam a duração das consultas, só o tempo sem resposta da rede.
+POSTGRES_CONNECT_ARGS = {
+    'connect_timeout': 10,
+    'keepalives': 1,
+    'keepalives_idle': 60,
+    'keepalives_interval': 10,
+    'keepalives_count': 3,
+    'tcp_user_timeout': 10000,
+}
+
 postgres_engine = (
     create_engine(
         settings.DATABASE_URL,
         pool_pre_ping=True,
+        connect_args=POSTGRES_CONNECT_ARGS,
     )
     if settings.DATABASE_URL
     else None
