@@ -1650,6 +1650,64 @@ def test_relatorios_dos_dois_status_montam_remessa_paciente_e_item(
     )
 
 
+def _tratativa_relatorio(id_, valor, status='recurso'):
+    return SimpleNamespace(
+        id=id_,
+        sn_ativo='true',
+        status_tratativa=status,
+        valor_recursado=Decimal(valor),
+        motivo_glosa='1714',
+        procedimento='90222377',
+    )
+
+
+def _linha_relatorio(valor_glosa, cd_lancamento=30):
+    return {
+        'numero_processo': 'P335842/2026',
+        'cd_remessa': 19258,
+        'cd_atendimento': 333264,
+        'conta': 400100,
+        'cd_lancamento': cd_lancamento,
+        'cd_pro_fat': '90222377',
+        'codigo_glosa': '1714',
+        'valor_glosa': Decimal(valor_glosa),
+    }
+
+
+def test_card_soma_tratativas_de_linhas_ligadas_ao_mesmo_lancamento():
+    # O relatório liga as duas linhas do serviço ao lançamento 30, mas cada
+    # recurso foi gravado no seu lançamento (30 e 46). O card repetia o de
+    # 0,27, perdia o de 0,53 e mostrava 0,26 pendente.
+    conta = ('p335842/2026', 19258, 333264, 400100)
+    linhas = financeiro._tratativas_linhas_relatorio(
+        [_linha_relatorio('0.27'), _linha_relatorio('0.53')],
+        {
+            (*conta, 30): [_tratativa_relatorio(1, '0.27')],
+            (*conta, 46): [_tratativa_relatorio(2, '0.53')],
+        },
+    )
+
+    assert [linha['valor_total_tratado'] for linha in linhas] == [
+        Decimal('0.27'),
+        Decimal('0.53'),
+    ]
+    assert all(linha['valor_pendente'] == 0 for linha in linhas)
+
+
+def test_card_nao_empresta_tratativa_de_outra_linha_do_relatorio():
+    # O lançamento 46 tem linha própria, com outro motivo de glosa: a
+    # tratativa dele não pode quitar a linha do lançamento 30.
+    conta = ('p335842/2026', 19258, 333264, 400100)
+    outra = _linha_relatorio('0.53', cd_lancamento=46)
+    outra['codigo_glosa'] = '1820'
+    linhas = financeiro._tratativas_linhas_relatorio(
+        [_linha_relatorio('0.53'), outra],
+        {(*conta, 46): [_tratativa_relatorio(2, '0.53')]},
+    )
+
+    assert [linha['valor_total_tratado'] for linha in linhas] == [0, 0]
+
+
 def test_follow_up_pagina_processos_por_competencia_mais_recente(
     session,
     usuario_teste,
