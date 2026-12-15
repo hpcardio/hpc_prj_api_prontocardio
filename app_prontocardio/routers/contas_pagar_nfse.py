@@ -129,31 +129,43 @@ SELECT f.nr_cgc_cpf AS cnpj,
 """)
 
 # Entradas de serviço e títulos já lançados para os fornecedores da fila.
+# O CNPJ (só dígitos) é calculado uma vez por fornecedor e materializado antes
+# do filtro: com o REGEXP_REPLACE direto no WHERE o Oracle o reavalia para cada
+# valor das listas IN (CNPJs + raízes), e a consulta passava de 10 s.
 SQL_LANCADAS = text("""
-SELECT REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', '') AS cnpj,
+WITH fornecedores AS (
+    SELECT /*+ MATERIALIZE */ f.cd_fornecedor AS cd_fornecedor,
+           REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', '') AS cnpj
+      FROM dbamv.fornecedor f
+     WHERE f.nr_cgc_cpf IS NOT NULL
+),
+alvos AS (
+    SELECT /*+ MATERIALIZE */ cd_fornecedor, cnpj
+      FROM fornecedores
+     WHERE cnpj IN :cnpjs OR SUBSTR(cnpj, 1, 8) IN :raizes
+)
+SELECT a.cnpj AS cnpj,
        e.nr_documento AS nr_documento,
        e.cd_ent_serv AS cd_ent_serv,
        e.cd_con_pag AS cd_con_pag,
        e.cd_usuario AS cd_usuario,
        'ENT_SERV' AS origem
-  FROM dbamv.ent_serv e
-  JOIN dbamv.fornecedor f ON f.cd_fornecedor = e.cd_fornecedor
+  FROM alvos a
+  JOIN dbamv.ent_serv e ON e.cd_fornecedor = a.cd_fornecedor
  WHERE e.dt_entrada >= ADD_MONTHS(TRUNC(SYSDATE), -:meses)
-   AND (REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', '') IN :cnpjs
-        OR SUBSTR(REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', ''), 1, 8) IN :raizes)
 UNION ALL
-SELECT REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', '') AS cnpj,
+SELECT a.cnpj AS cnpj,
        c.nr_documento AS nr_documento,
        NULL AS cd_ent_serv,
        c.cd_con_pag AS cd_con_pag,
        c.cd_usuario_ins AS cd_usuario,
        'CON_PAG' AS origem
-  FROM dbamv.con_pag c
-  JOIN dbamv.fornecedor f ON f.cd_fornecedor = c.cd_fornecedor
+  FROM alvos a
+  JOIN dbamv.con_pag c ON c.cd_fornecedor = a.cd_fornecedor
  WHERE c.dt_lancamento >= ADD_MONTHS(TRUNC(SYSDATE), -:meses)
-   AND (REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', '') IN :cnpjs
-        OR SUBSTR(REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', ''), 1, 8) IN :raizes)
-""").bindparams(bindparam('cnpjs', expanding=True), bindparam('raizes', expanding=True))
+""").bindparams(
+    bindparam('cnpjs', expanding=True), bindparam('raizes', expanding=True)
+).execution_options(prontoglosa_fetch_rows=1000)
 
 
 def _oficinas_mv(oracle: Session) -> dict[int, dict]:
@@ -362,7 +374,8 @@ SELECT REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', '') AS cnpj,
   LEFT JOIN dbasgu.usuarios u ON u.cd_usuario = e.cd_usuario
  WHERE e.dt_entrada >= ADD_MONTHS(TRUNC(SYSDATE), -:meses)
 """
-SQL_LANCAMENTOS_ENT_SERV = text(_SQL_LANCAMENTOS_ENT_SERV)
+# Milhares de linhas: lote de 1000 por ida ao MV (o padrão de 100 custa uma ida a cada 100).
+SQL_LANCAMENTOS_ENT_SERV = text(_SQL_LANCAMENTOS_ENT_SERV).execution_options(prontoglosa_fetch_rows=1000)
 SQL_LANCAMENTOS_ENT_SERV_DO_FORNECEDOR = text(
     _SQL_LANCAMENTOS_ENT_SERV
     + "   AND REGEXP_REPLACE(f.nr_cgc_cpf, '[^0-9]', '') = :cnpj\n"

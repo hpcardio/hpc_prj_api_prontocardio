@@ -1053,3 +1053,30 @@ def test_listagem_repassa_exclusao_de_provisoes_oc_a_todas_consultas(
     assert detalhes.call_count == 2
     for chamada in consulta.call_args_list + detalhes.call_args_list:
         assert chamada.kwargs['excluir_provisoes_oc'] is True
+
+
+def test_filtrar_ou_limpar_com_o_mesmo_periodo_nao_consulta_a_view_de_novo():
+    linha = {
+        'codigo_fornecedor': 10,
+        'nome_fornecedor': 'Fornecedor Teste',
+        'valor_total': '100',
+        'valor_total_vencido': '0',
+        'valor_total_honrado': '0',
+        'saldo_a_pagar': '100',
+        'valor_corrente': '100',
+        'vencimento_mais_antigo': None,
+        'novos_vencidos_7d': '0',
+        'titulos_vencidos': 0,
+        'titulos_correntes': 1,
+    }
+    oracle = FakeSession([[linha], [linha]])
+
+    primeira = contas_pagar._consultar_oracle(oracle)
+    primeira[0]['titulos'].append('alterado pela rota')
+    segunda = contas_pagar._consultar_oracle(oracle)
+    contas_pagar._consultar_oracle(oracle, incluir_pagos=True)
+
+    # A 2ª chamada igual veio do cache; com incluir_pagos consulta de novo.
+    assert [p['incluir_pagos'] for _, p in oracle.executions] == [0, 1]
+    assert segunda[0]['titulos'] == []
+    assert segunda[0]['codigo_fornecedor'] == 10
