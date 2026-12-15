@@ -127,16 +127,17 @@ def test_consultas_identificam_acordo_pelo_historico_e_pelo_parcelamento():
     for consulta in (
         contas_pagar.ORACLE_FORNECEDORES_QUERY,
         contas_pagar.ORACLE_TITULOS_QUERY,
-        contas_pagar.ORACLE_TITULOS_TODOS_QUERY,
+        contas_pagar.ORACLE_ACORDOS_TODOS_QUERY,
     ):
         sql = consulta.text
         assert 'dbamv.historico_prorrogacao' in sql
         assert "l.ds_coluna = 'VL_DUPLICATA'" in sql
         assert 'hv.vencimento_original < TRUNC(hv.data_acordo)' in sql
-        assert (
-            'LEFT JOIN acordos a ON a.cd_itcon_pag = v.codigo_parcela_pk'
-            in sql
-        )
+        if consulta is not contas_pagar.ORACLE_ACORDOS_TODOS_QUERY:
+            assert (
+                'LEFT JOIN acordos a ON a.cd_itcon_pag = v.codigo_parcela_pk'
+                in sql
+            )
     assert 'AS valor_em_acordo' in contas_pagar.ORACLE_FORNECEDORES_QUERY.text
     assert 'p.vencimento_original,\n       p.data_acordo' in (
         contas_pagar.ORACLE_TITULOS_QUERY.text

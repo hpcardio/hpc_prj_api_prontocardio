@@ -492,17 +492,58 @@ _GROUP_BY_TITULOS = (
 )
 
 
-def _sem_filtro_fornecedor(sql: str) -> str:
+def _trocar(sql: str, trecho: str, novo: str = '') -> str:
+    if sql.count(trecho) != 1:
+        raise ValueError(f'Trecho ausente ou repetido na consulta: {trecho!r}')
+    return sql.replace(trecho, novo)
+
+
+def _titulos_sem_filtro_fornecedor(sql: str) -> str:
+    """Só os títulos: sem fornecedor, pagamentos, acordos e ordenação."""
     inicio = sql.index(_FILTRO_FORNECEDORES_TITULOS)
-    return sql[:inicio] + sql[sql.index(_GROUP_BY_TITULOS):]
+    sql = sql[:inicio] + sql[sql.index(_GROUP_BY_TITULOS):]
+    sql = 'WITH ' + sql[sql.index('parcelas AS (\n'):]
+    for trecho in (
+        '           MAX(a.vencimento_original) AS vencimento_original,\n'
+        '           MAX(a.data_acordo) AS data_acordo,\n'
+        '           MAX(a.parcela_nova) AS acordo_parcela_nova,\n',
+        '     LEFT JOIN acordos a ON a.cd_itcon_pag = v.codigo_parcela_pk\n',
+        '       NVL(pg.valor_pago, 0) AS valor_honrado_oracle,\n'
+        '       pg.pagamentos_mv,\n',
+        ',\n       p.vencimento_original,\n       p.data_acordo,\n'
+        '       p.acordo_parcela_nova',
+        '  LEFT JOIN pagamentos pg'
+        ' ON pg.codigo_parcela_pk = p.codigo_parcela_pk\n',
+        ' ORDER BY p.codigo_fornecedor, p.data_vencimento,'
+        ' p.codigo_parcela_pk\n',
+    ):
+        sql = _trocar(sql, trecho)
+    return sql
 
 
-# Same titles query without the supplier filter. With more than one IN block
-# (a full export), each block rescanned the MV view (~17 s per 1000
-# suppliers); one scan filtered in Python returns the same titles.
+def _pagamentos_de_todos(sql: str) -> str:
+    inicio = sql.index('pagamentos_distintos AS (\n')
+    blocos = sql[inicio:sql.index('parcelas AS (\n')].rstrip().rstrip(',')
+    return (
+        f'WITH {blocos}\n'
+        'SELECT codigo_parcela_pk, valor_pago, pagamentos_mv FROM pagamentos'
+    )
+
+
+# Exportação completa: mesmos títulos, sem o filtro de fornecedor. Uma consulta
+# só levava de 14 a 38 s e estourava PAYABLES_MV_CALL_TIMEOUT_MS (20 s); as três
+# partes, lidas em separado e juntadas em Python, levam poucos segundos cada.
 ORACLE_TITULOS_TODOS_QUERY = text(
-    _sem_filtro_fornecedor(ORACLE_TITULOS_QUERY.text)
+    _titulos_sem_filtro_fornecedor(ORACLE_TITULOS_QUERY.text)
 )
+ORACLE_PAGAMENTOS_TODOS_QUERY = text(
+    _pagamentos_de_todos(ORACLE_TITULOS_QUERY.text)
+)
+ORACLE_ACORDOS_TODOS_QUERY = text(f"""
+WITH {ACORDOS_CTE}
+SELECT cd_itcon_pag, vencimento_original, data_acordo, parcela_nova
+  FROM acordos
+""")
 
 
 def _decimal(value) -> Decimal:
@@ -613,6 +654,39 @@ def _consultar_oracle(
     return resultado
 
 
+def _ler_titulos_todos(session: Session, filtros: dict) -> list[dict]:
+    """Linhas de ORACLE_TITULOS_QUERY para todos os fornecedores."""
+    def ler(consulta, parametros):
+        return read_payables_rows(
+            session,
+            consulta.execution_options(prontoglosa_fetch_rows=1000),
+            parametros,
+        )
+
+    titulos = ler(ORACLE_TITULOS_TODOS_QUERY, filtros)
+    pagamentos = {
+        row['codigo_parcela_pk']: row
+        for row in ler(ORACLE_PAGAMENTOS_TODOS_QUERY, {})
+    }
+    acordos = {
+        row['cd_itcon_pag']: row
+        for row in ler(ORACLE_ACORDOS_TODOS_QUERY, {})
+    }
+    linhas = []
+    for titulo in titulos:
+        pagamento = pagamentos.get(titulo['codigo_parcela_pk'], {})
+        acordo = acordos.get(titulo['codigo_parcela_pk'], {})
+        linhas.append({
+            **titulo,
+            'valor_honrado_oracle': pagamento.get('valor_pago') or 0,
+            'pagamentos_mv': pagamento.get('pagamentos_mv'),
+            'vencimento_original': acordo.get('vencimento_original'),
+            'data_acordo': acordo.get('data_acordo'),
+            'acordo_parcela_nova': acordo.get('parcela_nova'),
+        })
+    return linhas
+
+
 def _consultar_titulos_oracle(
     session: Session,
     codigos_fornecedor: list[int | str],
@@ -637,13 +711,7 @@ def _consultar_titulos_oracle(
             solicitados = set(codigos_fornecedor)
             rows = [
                 row
-                for row in read_payables_rows(
-                    session,
-                    ORACLE_TITULOS_TODOS_QUERY.execution_options(
-                        prontoglosa_fetch_rows=1000
-                    ),
-                    filtros,
-                )
+                for row in _ler_titulos_todos(session, filtros)
                 if row['codigo_parcela_pk'] is not None
                 and _identidade_fornecedor(row) in solicitados
             ]
