@@ -693,7 +693,9 @@ def test_nota_da_filial_lancada_no_cadastro_da_matriz_conta_como_lancada():
     assert item['mv']['cd_ent_serv'] == 41
     assert item['mv']['lancado_por'] == ['RH000001']
     sql, params = oracle.executions[0]
-    assert 'SUBSTR(REGEXP_REPLACE(f.nr_cgc_cpf' in sql
+    assert 'SUBSTR(cnpj, 1, 8) IN' in sql
+    # CNPJ calculado uma vez por fornecedor (CTE), não para cada valor do IN.
+    assert '/*+ MATERIALIZE */' in sql
     assert params['raizes'] == ['77777777']
 
 

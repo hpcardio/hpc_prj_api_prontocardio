@@ -11,8 +11,17 @@ from app_prontocardio.app import settings as app_settings
 from app_prontocardio.database import get_session_postgres
 from app_prontocardio.models import Usuario, table_registry
 from app_prontocardio.security import gera_hash_senha
+from app_prontocardio.services.cache_mv import cache_contas_pagar
 
 app_settings.RUN_MIGRATIONS_ON_STARTUP = False
+
+
+@pytest.fixture(autouse=True)
+def _cache_mv_limpo():
+    """Cada teste consulta o MV falso do zero, sem resultado de outro."""
+    cache_contas_pagar.limpar()
+    yield
+    cache_contas_pagar.limpar()
 
 
 @pytest.fixture

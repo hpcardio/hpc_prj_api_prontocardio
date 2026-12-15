@@ -25,6 +25,10 @@ from app_prontocardio.payables_priority import (
     classification,
 )
 from app_prontocardio.security import valida_token_usuario_atual
+from app_prontocardio.services.cache_mv import (
+    cache_contas_pagar,
+    chave_da_consulta,
+)
 from app_prontocardio.services.payables_mv import read_payables_rows
 
 router = APIRouter(
@@ -506,19 +510,27 @@ def _consultar_oracle(
     incluir_pagos: bool = False,
     excluir_provisoes_oc: bool = False,
 ) -> list[dict]:
+    parametros = {
+        'data_inicio': data_inicio,
+        'data_fim': data_fim,
+        'hoje': _hoje_hospital(),
+        'classificacao': classificacao,
+        'incluir_pagos': 1 if incluir_pagos else 0,
+        'excluir_provisoes_oc': 1 if excluir_provisoes_oc else 0,
+        'processo_provisao_oc': PROCESSO_PROVISAO_OC,
+    }
     try:
-        rows = read_payables_rows(
-            session,
-            ORACLE_FORNECEDORES_QUERY,
-            {
-                'data_inicio': data_inicio,
-                'data_fim': data_fim,
-                'hoje': _hoje_hospital(),
-                'classificacao': classificacao,
-                'incluir_pagos': 1 if incluir_pagos else 0,
-                'excluir_provisoes_oc': 1 if excluir_provisoes_oc else 0,
-                'processo_provisao_oc': PROCESSO_PROVISAO_OC,
-            },
+        # Filtros, limpeza e paginação repetem estes parâmetros: o resultado
+        # da view fica em cache curto (services/cache_mv.py).
+        rows = cache_contas_pagar.linhas(
+            chave_da_consulta('fornecedores', parametros),
+            lambda: read_payables_rows(
+                session,
+                ORACLE_FORNECEDORES_QUERY.execution_options(
+                    prontoglosa_fetch_rows=1000
+                ),
+                parametros,
+            ),
         )
     except SQLAlchemyError as exc:
         raise HTTPException(
@@ -608,16 +620,20 @@ def _consultar_titulos_oracle(
                 if isinstance(codigo, str)
                 and codigo.startswith(SEM_CADASTRO_PREFIX)
             ]
-            rows = read_payables_rows(
-                session,
-                ORACLE_TITULOS_QUERY.execution_options(
-                    prontoglosa_fetch_rows=1000
+            parametros = {
+                'codigos_fornecedor': codigos,
+                'referencias_sem_cadastro': referencias,
+                **filtros,
+            }
+            rows = cache_contas_pagar.linhas(
+                chave_da_consulta('titulos', parametros),
+                lambda: read_payables_rows(
+                    session,
+                    ORACLE_TITULOS_QUERY.execution_options(
+                        prontoglosa_fetch_rows=1000
+                    ),
+                    parametros,
                 ),
-                {
-                    'codigos_fornecedor': codigos,
-                    'referencias_sem_cadastro': referencias,
-                    **filtros,
-                },
             )
     except SQLAlchemyError as exc:
         raise HTTPException(
