@@ -169,6 +169,10 @@ def _numero_log(coluna: str) -> str:
 # primeira alteração. "Parcelar" reduz o valor da parcela de origem (gravado
 # pela TRG_LOG_ITCON_PAG em LOG_FNFI) e cria parcelas novas na mesma conta,
 # sem histórico: elas herdam o vencimento original da parcela de origem.
+# O MV não grava quando a parcela foi criada. CD_ITCON_PAG é sequencial: se
+# um código igual ou maior já aparecia no log antes do dia do parcelamento, a
+# parcela já existia e não é do acordo. Reduções de até R$ 1,00 são acertos de
+# centavos entre parcelas, não parcelamento.
 ACORDOS_CTE = f"""
 historico_vencimento AS (
     SELECT h.cd_itcon_pag,
@@ -188,20 +192,61 @@ acordos_proprios AS (
       JOIN dbamv.itcon_pag i ON i.cd_itcon_pag = hv.cd_itcon_pag
      WHERE hv.vencimento_original < TRUNC(hv.data_acordo)
 ),
-acordos_parcelados AS (
-    SELECT a.cd_con_pag,
-           MIN(a.vencimento_original) AS vencimento_original,
-           MIN(a.data_acordo) AS data_acordo
+reducoes_acordo AS (
+    SELECT a.cd_con_pag, a.cd_itcon_pag, a.vencimento_original, a.data_acordo,
+           TRUNC(l.dt_atualizacao) AS dia,
+           {_numero_log('l.vl_anterior')}
+               - {_numero_log('l.vl_atual')} AS valor_reduzido
       FROM acordos_proprios a
-     WHERE EXISTS (
-           SELECT 1
+      JOIN dbamv.log_fnfi l
+        ON l.cd_identificacao = 2
+       AND l.cd_origem = a.cd_itcon_pag
+       AND l.ds_coluna = 'VL_DUPLICATA'
+     WHERE l.dt_atualizacao >= TRUNC(a.data_acordo)
+       AND {_numero_log('l.vl_anterior')}
+               - {_numero_log('l.vl_atual')} > 1
+),
+ultima_parcela_anterior AS (
+    -- Maior código de parcela já movimentado antes de cada dia.
+    SELECT dia,
+           MAX(maior_codigo) OVER (
+               ORDER BY dia ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+           ) AS cd_itcon_pag
+      FROM (
+           SELECT TRUNC(l.dt_atualizacao) AS dia,
+                  MAX(l.cd_origem) AS maior_codigo
              FROM dbamv.log_fnfi l
             WHERE l.cd_identificacao = 2
-              AND l.cd_origem = a.cd_itcon_pag
-              AND l.ds_coluna = 'VL_DUPLICATA'
-              AND {_numero_log('l.vl_atual')} < {_numero_log('l.vl_anterior')}
+            GROUP BY TRUNC(l.dt_atualizacao)
+      )
+),
+acordos_parcelados AS (
+    -- Origem: redução mais recente; no mesmo dia, a de valor igual ao da
+    -- parcela nova; persistindo o empate, o vencimento mais antigo.
+    SELECT i.cd_itcon_pag,
+           MIN(r.vencimento_original) KEEP (
+               DENSE_RANK FIRST ORDER BY r.dia DESC,
+                   CASE WHEN r.valor_reduzido = i.vl_duplicata
+                        THEN 0 ELSE 1 END,
+                   r.vencimento_original, r.data_acordo
+           ) AS vencimento_original,
+           MIN(r.data_acordo) KEEP (
+               DENSE_RANK FIRST ORDER BY r.dia DESC,
+                   CASE WHEN r.valor_reduzido = i.vl_duplicata
+                        THEN 0 ELSE 1 END,
+                   r.vencimento_original, r.data_acordo
+           ) AS data_acordo
+      FROM reducoes_acordo r
+      JOIN ultima_parcela_anterior u ON u.dia = r.dia
+      JOIN dbamv.itcon_pag i
+        ON i.cd_con_pag = r.cd_con_pag
+       AND i.cd_itcon_pag > r.cd_itcon_pag
+       AND i.cd_itcon_pag > u.cd_itcon_pag
+     WHERE NOT EXISTS (
+           SELECT 1 FROM historico_vencimento hv
+            WHERE hv.cd_itcon_pag = i.cd_itcon_pag
      )
-     GROUP BY a.cd_con_pag
+     GROUP BY i.cd_itcon_pag
 ),
 acordos AS (
     -- Poucas centenas de linhas: calculadas uma vez e juntadas por hash.
@@ -211,14 +256,9 @@ acordos AS (
                   0 AS parcela_nova
              FROM acordos_proprios
            UNION ALL
-           SELECT i.cd_itcon_pag, ap.vencimento_original, ap.data_acordo,
+           SELECT cd_itcon_pag, vencimento_original, data_acordo,
                   1 AS parcela_nova
-             FROM dbamv.itcon_pag i
-             JOIN acordos_parcelados ap ON ap.cd_con_pag = i.cd_con_pag
-            WHERE NOT EXISTS (
-                  SELECT 1 FROM historico_vencimento hv
-                   WHERE hv.cd_itcon_pag = i.cd_itcon_pag
-            )
+             FROM acordos_parcelados
       )
 )"""
 
