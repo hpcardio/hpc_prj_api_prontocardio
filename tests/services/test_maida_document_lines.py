@@ -54,7 +54,7 @@ def test_distinct_lines_and_conflicting_values_are_preserved():
     original = line()
     for changes in (
         {'linha_maida': 77},
-        {'documento_maida_id': 'another-document'},
+        {'numero_lote': 'another-lot'},
         {'aba_maida': 'another-sheet'},
         {'valor_glosa': Decimal('29')},
         {'numero_guia_senha': 'different-guide'},
@@ -70,6 +70,23 @@ def test_distinct_lines_and_conflicting_values_are_preserved():
             original,
             other,
         ]
+
+
+def test_same_lot_line_under_several_document_ids_counts_once():
+    # Lote 33890: o portal lista o mesmo demonstrativo com dois ids, e a
+    # glosa de 580,95 aparecia como 1.161,90 com quantidade 2.
+    original = line()
+    copy = line(documento_maida_id='document-copy', id_registro='second')
+    assert list(unique_document_lines([original, copy])) == [original]
+
+
+def test_without_lot_number_the_document_id_identifies_the_line():
+    original = line(numero_lote=None)
+    other = line(numero_lote=None, documento_maida_id='another-document')
+    assert list(unique_document_lines([original, other, original])) == [
+        original,
+        other,
+    ]
 
 
 def test_each_treatment_keeps_its_document_values():
