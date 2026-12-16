@@ -448,6 +448,12 @@ SELECT numero_processo, tipo_documento, exercicio, numero_empenho, data_empenho,
        numero_nfse, data_pagamento, ordem_bancaria, valor, valor_liquido
   FROM api_prontocardio.documentos_financeiros_ipm
 """)
+# Sem a árvore de documentos no SPU, a leitura não prova que falta a nota.
+SQL_LIDOS_IPM = text("""
+SELECT numero_processo
+  FROM api_prontocardio.documentos_financeiros_ipm_leituras
+ WHERE observacao IS NULL OR observacao LIKE 'Documentos sem tipo%'
+""")
 SQL_VERSAO_IPM = text("""
 SELECT max(lido_em)::text FROM api_prontocardio.documentos_financeiros_ipm_leituras
 """)
@@ -461,14 +467,16 @@ _ultimo_ipm: dict[str, FluxoIpm] = {}
 
 def _ler_fluxo_ipm(postgres) -> FluxoIpm:
     tabelas = postgres.execute(SQL_TABELAS_IPM).mappings().first() or {}
-    relatorios, documentos, notas = [], [], []
+    relatorios, documentos, notas, lidos = [], [], [], []
     if tabelas.get('relatorios'):
         relatorios = postgres.execute(SQL_RELATORIOS_IPM).mappings().all()
     if tabelas.get('documentos'):
         documentos = postgres.execute(SQL_DOCUMENTOS_IPM).mappings().all()
     if documentos:
         notas = _notas_do_tomador(postgres, TOMADOR_IPM)
-    return FluxoIpm(CD_CONVENIO_IPM, relatorios, documentos, notas)
+    if tabelas.get('leituras'):
+        lidos = postgres.execute(SQL_LIDOS_IPM).scalars().all()
+    return FluxoIpm(CD_CONVENIO_IPM, relatorios, documentos, notas, lidos)
 
 
 def fluxo_ipm(postgres) -> FluxoIpm:
@@ -786,6 +794,8 @@ def _bate_busca(item, termo: str) -> bool:
         alvos.append(str(item['protocolo_planilha']['numero']))
     if item['nfse']:
         alvos.append(str(item['nfse']['numero']))
+    if (item['protocolo'] or {}).get('nfse_planilha'):
+        alvos.append(str(item['protocolo']['nfse_planilha']['numero']))
     return any(termo in alvo for alvo in alvos)
 
 
