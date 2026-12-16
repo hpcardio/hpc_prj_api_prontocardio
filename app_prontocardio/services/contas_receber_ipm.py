@@ -8,7 +8,9 @@ Regras puras (pedido de 16/12/2026), usadas pela rota ``contas_receber``:
 - nota de empenho = o convênio pediu a NFS ("NFS autorizadas");
 - NFS emitida para o empenho = "Aguardando recebimento". A nota anexada ao
   processo decide; sem ela, vale o empenho citado na discriminação;
-- comprovante de pagamento = "Recebidas s/ conciliação bancária".
+- comprovante de pagamento = "Recebidas s/ conciliação bancária";
+- a NFS que só está na planilha não vale quando o processo foi lido no SPU e
+  não tem nenhum desses documentos: fica "a conferir" (``nfse_planilha``).
 """
 
 import re
@@ -140,8 +142,12 @@ def processo_da_remessa(relatorios, situacoes):
 class FluxoIpm:
     """Protocolos, notas e pagamentos do IPM para montar o fluxo."""
 
-    def __init__(self, cd_convenio, relatorios=(), documentos=(), notas=()):
+    def __init__(  # noqa: PLR0913, PLR0917
+        self, cd_convenio, relatorios=(), documentos=(), notas=(), lidos=()
+    ):
         self.cd_convenio = cd_convenio
+        # Processos que a DAG conseguiu abrir no SPU (com ou sem documentos).
+        self.lidos = frozenset(lidos)
         self.situacoes = situacao_dos_processos(documentos, notas)
         self.processos = processo_da_remessa(relatorios, self.situacoes)
         self.dados = {r['numero_processo']: r for r in relatorios}
@@ -186,6 +192,19 @@ class FluxoIpm:
                 resultado[numero] = (cobrado, liberado)
         return resultado
 
+    def _conferir_nota_da_planilha(self, vinculo):
+        nfse = vinculo.get('nfse')
+        numero = vinculo['protocolo']['numero']
+        if (
+            nfse
+            and nfse.get('origem') == 'planilha'
+            and not vinculo.get('recebimentos')
+            and numero in self.lidos
+            and numero not in self.situacoes
+        ):
+            vinculo['nfse'] = None
+            vinculo['protocolo']['nfse_planilha'] = nfse
+
     def preparar(self, remessas, vinculos, sugestoes):
         """Completa o protocolo gravado e sugere o das demais remessas."""
         remessas = [
@@ -196,6 +215,7 @@ class FluxoIpm:
             cd = remessa['cd_remessa']
             vinculo = vinculos.get(cd)
             if vinculo:
+                self._conferir_nota_da_planilha(vinculo)
                 protocolo = vinculo['protocolo']
                 dados = self.dados.get(protocolo['numero'])
                 if dados is None:

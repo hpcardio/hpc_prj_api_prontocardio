@@ -274,3 +274,57 @@ def test_tabela_travada_usa_a_ultima_leitura(monkeypatch):
 
     boa = rota.fluxo_ipm(Sessao({'relatorios': False}))
     assert rota.fluxo_ipm(SessaoTravada({'relatorios': True})) is boa
+
+
+def vinculo_com_nota(origem='planilha', recebimentos=()):
+    return {1: {
+        'protocolo': {'id': 7, 'numero': 'P1/2030', 'origem': 'planilha'},
+        'nfse': {
+            'numero': '44', 'prestador_cnpj': None, 'origem': origem,
+            'data_emissao': date(2030, 11, 1), 'valor': None,
+            'valor_liquido': None,
+        },
+        'recebimentos': list(recebimentos),
+    }}
+
+
+def test_nota_so_da_planilha_nao_vale_sem_documento_no_spu():
+    ipm = FluxoIpm(IPM, [relatorio(1)], lidos=['P1/2030'])
+    item = montar([remessa(1)], ipm, vinculo_com_nota())[1]
+    assert item['situacao_fluxo'] == 'nao_autorizada'
+    assert item['nfse'] is None
+    assert item['protocolo']['nfse_planilha']['numero'] == '44'
+    assert rota._bate_busca(item, '44')
+
+
+@pytest.mark.parametrize(
+    ('origem', 'lidos', 'documentos', 'etapa'),
+    [
+        # Processo que a DAG não leu: não há como contestar a planilha.
+        ('planilha', [], [], 'aguardando_recebimento'),
+        ('manual', ['P1/2030'], [], 'aguardando_recebimento'),
+        ('planilha', ['P1/2030'], [empenho()], 'aguardando_recebimento'),
+        (
+            'planilha', ['P1/2030'], [comprovante()],
+            'recebido_sem_conciliacao',
+        ),
+    ],
+)
+def test_nota_do_vinculo_continua_valendo(origem, lidos, documentos, etapa):
+    ipm = FluxoIpm(IPM, [relatorio(1)], documentos, lidos=lidos)
+    item = montar([remessa(1)], ipm, vinculo_com_nota(origem))[1]
+    assert item['nfse']['numero'] == '44'
+    assert item['situacao_fluxo'] == etapa
+    assert 'nfse_planilha' not in item['protocolo']
+
+
+def test_nota_da_planilha_com_recebimento_continua_valendo():
+    recebimento = {
+        'id': 1, 'data': date(2030, 12, 1), 'valor': Decimal('90.00'),
+        'valor_alocado': None, 'historico': 'CREDITO', 'origem': 'planilha',
+    }
+    ipm = FluxoIpm(IPM, [relatorio(1)], lidos=['P1/2030'])
+    item = montar(
+        [remessa(1)], ipm, vinculo_com_nota(recebimentos=[recebimento])
+    )[1]
+    assert item['situacao_fluxo'] == 'recebido'
