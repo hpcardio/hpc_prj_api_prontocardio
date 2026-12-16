@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
 from app_prontocardio.models import Usuario
 from app_prontocardio.panel_cache import CacheBusyError, SingleFlightTTLCache
@@ -452,7 +453,13 @@ SELECT max(lido_em)::text FROM api_prontocardio.documentos_financeiros_ipm_leitu
 """)
 
 
-def fluxo_ipm(postgres) -> FluxoIpm:
+# As DAGs do SPU alteram essas tabelas. Se uma delas estiver travada, a tela não
+# espera: usa a última leitura boa (ou fica sem o SPU até a próxima montagem).
+ESPERA_TRAVA_IPM = '2s'
+_ultimo_ipm: dict[str, FluxoIpm] = {}
+
+
+def _ler_fluxo_ipm(postgres) -> FluxoIpm:
     tabelas = postgres.execute(SQL_TABELAS_IPM).mappings().first() or {}
     relatorios, documentos, notas = [], [], []
     if tabelas.get('relatorios'):
@@ -462,6 +469,24 @@ def fluxo_ipm(postgres) -> FluxoIpm:
     if documentos:
         notas = _notas_do_tomador(postgres, TOMADOR_IPM)
     return FluxoIpm(CD_CONVENIO_IPM, relatorios, documentos, notas)
+
+
+def fluxo_ipm(postgres) -> FluxoIpm:
+    try:
+        postgres.execute(
+            text(f"SET LOCAL lock_timeout = '{ESPERA_TRAVA_IPM}'")
+        )
+        ipm = _ler_fluxo_ipm(postgres)
+        postgres.execute(text('SET LOCAL lock_timeout TO DEFAULT'))
+    except OperationalError:
+        postgres.rollback()
+        logger.warning(
+            'Fluxo do IPM: tabelas do SPU indisponíveis; usando a última leitura.',
+            exc_info=True,
+        )
+        return _ultimo_ipm.get('ipm') or FluxoIpm(CD_CONVENIO_IPM)
+    _ultimo_ipm['ipm'] = ipm
+    return ipm
 
 
 def vinculos_gravados(postgres) -> dict[int, dict]:
