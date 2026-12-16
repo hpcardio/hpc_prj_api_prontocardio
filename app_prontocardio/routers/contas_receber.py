@@ -775,6 +775,32 @@ def _opcoes_convenios(itens):
     return sorted(contagem.values(), key=lambda c: c['nome'])
 
 
+def fluxo_montado(oracle, postgres) -> tuple[list[dict], list[dict]]:
+    """Remessas do MV e o fluxo de todas elas (também usado no Fluxo de Caixa)."""
+    remessas = remessas_mv(oracle)
+    senhas = senhas_mv(remessas)
+    hoje = _hoje()
+    versao = versao_dos_dados(postgres)
+    chave = (
+        None if versao is None
+        else (versao, hoje, id(remessas), len(remessas), len(senhas))
+    )
+    todos = _cache_fluxo.obter(
+        chave,
+        lambda: montar_fluxo(
+            remessas,
+            processos_portal(postgres),
+            vinculos_gravados(postgres),
+            hoje,
+            notas_de_grupo(postgres),
+            retencoes_configuradas(postgres),
+            notas_do_portal(postgres),
+            senhas,
+        ),
+    )
+    return remessas, todos
+
+
 @router.get('/fluxo')
 def fluxo(
     oracle: SessionOracle,
@@ -802,27 +828,7 @@ def fluxo(
     """
     de = _competencia(competencia_de, 'Competência inicial')
     ate = _competencia(competencia_ate, 'Competência final')
-    remessas = remessas_mv(oracle)
-    senhas = senhas_mv(remessas)
-    hoje = _hoje()
-    versao = versao_dos_dados(postgres)
-    chave = (
-        None if versao is None
-        else (versao, hoje, id(remessas), len(remessas), len(senhas))
-    )
-    todos = _cache_fluxo.obter(
-        chave,
-        lambda: montar_fluxo(
-            remessas,
-            processos_portal(postgres),
-            vinculos_gravados(postgres),
-            hoje,
-            notas_de_grupo(postgres),
-            retencoes_configuradas(postgres),
-            notas_do_portal(postgres),
-            senhas,
-        ),
-    )
+    remessas, todos = fluxo_montado(oracle, postgres)
     filtrados = filtrar(
         todos,
         convenio=convenio,
