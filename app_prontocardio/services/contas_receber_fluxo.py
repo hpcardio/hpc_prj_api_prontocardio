@@ -46,6 +46,7 @@ PENDENCIA = {
 # anexar a NF; protocolado e fora de Notas Fiscais = NFS não autorizada;
 # Pendentes sem ENVIAR ou NFS vinculada = aguardando recebimento; Pagas =
 # recebida ("sem conciliação" enquanto o crédito não está no extrato).
+# No IPM os mesmos passos vêm dos documentos do SPU (contas_receber_ipm).
 SITUACOES = (
     ('protocolo', 'Aguardando protocolo'),
     ('nfs_autorizada', 'NFS autorizadas'),
@@ -334,18 +335,20 @@ def _dias(desde: date | None, hoje: date) -> int | None:
     return (hoje - desde).days if desde else None
 
 
-def montar_item(  # noqa: PLR0913
+def montar_item(  # noqa: PLR0912, PLR0913
     remessa,
     vinculo,
     sugestao,
     hoje,
     notas_por_nup=None,
     nups_dos_processos=None,
+    notas_dos_processos=None,
 ):
     """Uma remessa com a situação de cada etapa.
 
     ``vinculo``: dados gravados (protocolo, nfse, recebimentos) ou None.
     ``nups_dos_processos``: processo -> NUP na página Notas Fiscais do portal.
+    ``notas_dos_processos``: processo -> NFS do empenho (IPM, pelo SPU).
     """
     vinculo = vinculo or {}
     protocolo = vinculo.get('protocolo')
@@ -389,6 +392,10 @@ def montar_item(  # noqa: PLR0913
         nota = notas_por_nup.get(nup or '')
         if nota:
             nfse = {**nota, 'origem': 'nup_processo'}
+    if nfse is None and protocolo and notas_dos_processos:
+        nota = notas_dos_processos.get(protocolo.get('numero'))
+        if nota:
+            nfse = {**nota, 'origem': 'empenho'}
     recebimentos = (vinculo.get('recebimentos') or []) if nfse else []
 
     fechamento = remessa.get('dt_fechamento')
