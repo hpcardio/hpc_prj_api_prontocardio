@@ -6,6 +6,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from app_prontocardio.routers import contas_receber as rota
 from app_prontocardio.services.contas_receber_ipm import (
@@ -240,7 +241,8 @@ class Sessao:
 def test_sem_as_tabelas_do_spu_o_fluxo_segue_como_antes():
     sessao = Sessao({'relatorios': False, 'documentos': False})
     ipm = rota.fluxo_ipm(sessao)
-    assert sessao.consultas == [rota.SQL_TABELAS_IPM]
+    assert rota.SQL_RELATORIOS_IPM not in sessao.consultas
+    assert rota.SQL_DOCUMENTOS_IPM not in sessao.consultas
     assert montar([remessa(1)], ipm)[1]['situacao_fluxo'] == 'protocolo'
 
 
@@ -248,3 +250,27 @@ def test_nova_leitura_do_spu_renova_o_cache():
     antes = rota.versao_dos_dados(Sessao({'leituras': False}))
     depois = rota.versao_dos_dados(Sessao({'leituras': True}))
     assert len(depois) == len(antes) + 1
+
+
+class SessaoTravada(Sessao):
+    desfeito = False
+
+    def execute(self, sql, params=None):
+        if sql is rota.SQL_RELATORIOS_IPM:
+            raise OperationalError('', {}, Exception('lock timeout'))
+        return super().execute(sql, params)
+
+    def rollback(self):
+        self.desfeito = True
+
+
+def test_tabela_travada_usa_a_ultima_leitura(monkeypatch):
+    monkeypatch.setattr(rota, '_ultimo_ipm', {})
+    sessao = SessaoTravada({'relatorios': True})
+    vazio = rota.fluxo_ipm(sessao)
+    assert sessao.desfeito
+    assert "lock_timeout = '2s'" in str(sessao.consultas[0])
+    assert montar([remessa(1)], vazio)[1]['situacao_fluxo'] == 'protocolo'
+
+    boa = rota.fluxo_ipm(Sessao({'relatorios': False}))
+    assert rota.fluxo_ipm(SessaoTravada({'relatorios': True})) is boa
