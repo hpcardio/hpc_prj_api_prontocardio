@@ -453,7 +453,7 @@ def test_exportacao_ampla_filtra_fornecedores_em_python_com_sem_cadastro():
         _linha_titulo(7, None),  # no installment key: skipped
     ], [
         {'codigo_parcela_pk': 50, 'valor_pago': Decimal('300'),
-         'pagamentos_mv': '2026-06-09=300.00'},
+         'pagamentos_mv': '2026-06-09=300.00=28=Débito C/C'},
         {'codigo_parcela_pk': 51, 'valor_pago': Decimal('1'),
          'pagamentos_mv': None},
     ], [
@@ -472,7 +472,8 @@ def test_exportacao_ampla_filtra_fornecedores_em_python_com_sem_cadastro():
     # Pagamentos e acordos, lidos à parte, entram na parcela certa.
     assert titulos[0]['valor_honrado_oracle'] == Decimal('300.00')
     assert titulos[0]['pagamentos_mv'] == [
-        {'data': '2026-06-09', 'valor': '300.00'}
+        {'data': '2026-06-09', 'valor': '300.00',
+         'codigo_processo': 28, 'processo': 'Débito C/C'}
     ]
     assert titulos[0]['data_vencimento_original'] is None
     assert titulos[0]['acordo_parcela_nova'] is False
@@ -618,7 +619,10 @@ def test_titulo_traz_cada_pagamento_do_mv_e_a_empresa():
         'tipo_quitacao': 'quitado',
         'valor_honrado_oracle': Decimal('1000'),
         'data_pagamento_mv': datetime(2026, 12, 2),
-        'pagamentos_mv': '2026-12-01=937.50;2026-12-02=62.5;=0',
+        'pagamentos_mv': (
+            '2026-12-01=937.50=28=Débito C/C;'
+            '2026-12-02=62.5=1491=Desconto Total no Valor Devido  ;=0=='
+        ),
         'cd_multi_empresa': 2, 'empresa': 'PRONTO ATENDIMENTO',
         'codigo_processo': Decimal('1413'),
         'processo': 'Contas a Pagar de Diversos',
@@ -629,9 +633,12 @@ def test_titulo_traz_cada_pagamento_do_mv_e_a_empresa():
     (titulo,) = contas_pagar._consultar_titulos_oracle(oracle, [10])
 
     assert titulo['pagamentos_mv'] == [
-        {'data': '2026-12-01', 'valor': '937.50'},
-        {'data': '2026-12-02', 'valor': '62.50'},
-        {'data': None, 'valor': '0.00'},
+        {'data': '2026-12-01', 'valor': '937.50',
+         'codigo_processo': 28, 'processo': 'Débito C/C'},
+        {'data': '2026-12-02', 'valor': '62.50', 'codigo_processo': 1491,
+         'processo': 'Desconto Total no Valor Devido'},
+        {'data': None, 'valor': '0.00',
+         'codigo_processo': None, 'processo': None},
     ]
     assert titulo['cd_multi_empresa'] == 2
     assert titulo['empresa'] == 'PRONTO ATENDIMENTO'
@@ -656,6 +663,11 @@ def test_consulta_de_titulos_le_a_data_de_cada_pagamento():
         contas_pagar.ORACLE_PAGAMENTOS_TODOS_QUERY.text
     )
     assert 'LEFT JOIN dbamv.CON_PAG cp' in todos
+    # Processo da baixa: o do pagamento, não o do título.
+    for trecho in ('MAX(pc.cd_processo) AS codigo_processo',
+                   'ON prb.cd_processo = pc.cd_processo'):
+        assert trecho in sql, trecho
+        assert trecho in contas_pagar.ORACLE_PAGAMENTOS_TODOS_QUERY.text
     # Processo (por empresa) e conta contábil do título, como na M_CONPAG_RES.
     for trecho in ('MAX(pr.ds_processo) AS processo',
                    'pr.cd_multi_empresa = cp.cd_multi_empresa',
@@ -1117,3 +1129,8 @@ def test_filtrar_ou_limpar_com_o_mesmo_periodo_nao_consulta_a_view_de_novo():
     assert [p['incluir_pagos'] for _, p in oracle.executions] == [0, 1]
     assert segunda[0]['titulos'] == []
     assert segunda[0]['codigo_fornecedor'] == 10
+
+
+def test_lista_de_pagamentos_cabe_no_limite_do_listagg():
+    # data(10) + valor(15) + código(5) + nome(60) + separadores(4)
+    assert contas_pagar.LIMITE_PAGAMENTOS_MV * (10 + 15 + 5 + 60 + 4) <= 4000

@@ -353,7 +353,7 @@ HAVING SUM(saldo) > 0 OR :incluir_pagos = 1
 
 
 # Pagamentos do MV listados por parcela (ver LISTAGG em ORACLE_TITULOS_QUERY).
-LIMITE_PAGAMENTOS_MV = 100
+LIMITE_PAGAMENTOS_MV = 40
 
 ORACLE_TITULOS_QUERY = text(f"""
 WITH {ACORDOS_CTE},
@@ -366,24 +366,32 @@ pagamentos_distintos AS (
            -- quitada em vários dias, todos os pagamentos ficam com a data
            -- da quitação.
            MAX(pc.dt_pagamento) AS data_pagamento,
+           -- Processo da baixa (relatório Pagamentos Realizados do MV); o do
+           -- título é CON_PAG.CD_PROCESSO.
+           MAX(pc.cd_processo) AS codigo_processo,
+           MAX(prb.ds_processo) AS processo,
            ROW_NUMBER() OVER (
                PARTITION BY v.codigo_parcela_pk
                ORDER BY MAX(pc.dt_pagamento), v.codigo_pagamento_pk
            ) AS ordem
       FROM dbamv.HPC_V_CONTAS_A_PAGAR v
       LEFT JOIN dbamv.PAGCON_PAG pc ON pc.cd_pagcon_pag = v.codigo_pagamento_pk
+      LEFT JOIN dbamv.PROCESSO prb ON prb.cd_processo = pc.cd_processo
      WHERE v.codigo_pagamento_pk IS NOT NULL
        AND v.data_de_estorno IS NULL
      GROUP BY v.codigo_parcela_pk, v.codigo_pagamento_pk
 ),
 pagamentos AS (
     SELECT codigo_parcela_pk, SUM(valor_pago) AS valor_pago,
-           -- "AAAA-MM-DD=valor;..." em ordem de data. Limite por parcela
-           -- para caber nos 4000 bytes do LISTAGG (Oracle 12.1).
+           -- "AAAA-MM-DD=valor=código=processo;..." em ordem de data. Limite
+           -- por parcela e nome de até 60 bytes para caber nos 4000 bytes do
+           -- LISTAGG (Oracle 12.1).
            LISTAGG(
                CASE WHEN ordem <= {LIMITE_PAGAMENTOS_MV}
                     THEN TO_CHAR(data_pagamento, 'YYYY-MM-DD') || '='
-                         || TO_CHAR(valor_pago, 'FM999999999990.00')
+                         || TO_CHAR(valor_pago, 'FM999999999990.00') || '='
+                         || codigo_processo || '='
+                         || SUBSTRB(TRANSLATE(processo, ';=', ',-'), 1, 60)
                END, ';'
            ) WITHIN GROUP (ORDER BY ordem) AS pagamentos_mv
       FROM pagamentos_distintos
@@ -570,15 +578,22 @@ def _normalizar_data(value):
 
 
 def _pagamentos_mv(valor: str | None) -> list[dict]:
-    """Pagamentos do MV da parcela: [{'data': 'AAAA-MM-DD' ou None, 'valor': '0.00'}]."""
+    """Pagamentos do MV da parcela, cada um com o processo da baixa.
+
+    [{'data': 'AAAA-MM-DD' ou None, 'valor': '0.00',
+      'codigo_processo': 28 ou None, 'processo': 'Débito C/C' ou None}]
+    """
     pagamentos = []
     for item in (valor or '').split(';'):
-        data, separador, quantia = item.partition('=')
+        data, separador, resto = item.partition('=')
         if not separador:
             continue
+        quantia, codigo, processo = (resto.split('=', 2) + ['', ''])[:3]
         pagamentos.append({
             'data': data or None,
             'valor': _serializar_decimal(_decimal(quantia)),
+            'codigo_processo': int(codigo) if codigo else None,
+            'processo': processo.strip() or None,
         })
     return pagamentos
 
