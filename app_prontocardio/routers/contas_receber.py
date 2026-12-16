@@ -51,6 +51,7 @@ from app_prontocardio.services.contas_receber_fluxo import (
     resumo_funil,
 )
 from app_prontocardio.services.contas_receber_guias import SenhasDasRemessas
+from app_prontocardio.services.contas_receber_ipm import FluxoIpm
 
 logger = logging.getLogger('uvicorn.error')
 
@@ -66,6 +67,7 @@ COMPETENCIA_INICIAL = date(2025, 1, 1)
 # Particular não passa por protocolo nem NFS de convênio.
 CONVENIOS_FORA = (3,)
 CD_CONVENIO_ISSEC = 46
+CD_CONVENIO_IPM = 10
 
 
 def acesso_fluxo(usuario: UsuarioAtual) -> Usuario:
@@ -393,28 +395,73 @@ def retencoes_configuradas(postgres) -> dict[int, dict]:
     }
 
 
+def _notas_do_tomador(postgres, tomador: str) -> list[dict]:
+    """NFS emitidas pelo hospital para o CNPJ do convênio (sem as canceladas)."""
+    notas = []
+    for linha in postgres.execute(
+        SQL_NFSE_CONVENIO, {'tomador': tomador}
+    ).mappings():
+        emissao = linha['data_hora']
+        if isinstance(emissao, datetime):
+            emissao = emissao.astimezone(FUSO_HOSPITAL).date()
+        notas.append({
+            'numero': linha['numero_nfse'],
+            'prestador_cnpj': linha['prestador_cnpj'],
+            'data_emissao': emissao,
+            'valor': dinheiro(linha['valor_servicos']),
+            'valor_liquido': (
+                dinheiro(linha['valor_liquido_nfse'])
+                if linha['valor_liquido_nfse'] is not None
+                else None
+            ),
+            'discriminacao': linha['discriminacao'],
+        })
+    return notas
+
+
 def notas_de_grupo(postgres) -> dict[str, dict]:
     notas = []
     for tomador in TOMADOR_CONVENIO.values():
-        for linha in postgres.execute(
-            SQL_NFSE_CONVENIO, {'tomador': tomador}
-        ).mappings():
-            emissao = linha['data_hora']
-            if isinstance(emissao, datetime):
-                emissao = emissao.astimezone(FUSO_HOSPITAL).date()
-            notas.append({
-                'numero': linha['numero_nfse'],
-                'prestador_cnpj': linha['prestador_cnpj'],
-                'data_emissao': emissao,
-                'valor': dinheiro(linha['valor_servicos']),
-                'valor_liquido': (
-                    dinheiro(linha['valor_liquido_nfse'])
-                    if linha['valor_liquido_nfse'] is not None
-                    else None
-                ),
-                'discriminacao': linha['discriminacao'],
-            })
+        notas += _notas_do_tomador(postgres, tomador)
     return notas_por_nup(notas)
+
+
+# IPM: processos e documentos que as DAGs do SPU gravam. Cada tabela só existe
+# depois da primeira carga da DAG correspondente.
+TOMADOR_IPM = '07965184000173'
+SQL_TABELAS_IPM = text("""
+SELECT to_regclass('api_prontocardio.processos_relatorios_ipm') IS NOT NULL
+         AND to_regclass('api_prontocardio.processos_ipm') IS NOT NULL AS relatorios,
+       to_regclass('api_prontocardio.documentos_financeiros_ipm') IS NOT NULL AS documentos,
+       to_regclass('api_prontocardio.documentos_financeiros_ipm_leituras') IS NOT NULL AS leituras
+""")
+SQL_RELATORIOS_IPM = text("""
+SELECT r.cd_remessa, r.numero_processo, p.data_abertura,
+       UPPER(BTRIM(p.status_processo)) AS status_processo
+  FROM (SELECT DISTINCT cd_remessa, numero_processo
+          FROM api_prontocardio.processos_relatorios_ipm) r
+  JOIN api_prontocardio.processos_ipm p USING (numero_processo)
+""")
+SQL_DOCUMENTOS_IPM = text("""
+SELECT numero_processo, tipo_documento, exercicio, numero_empenho, data_empenho,
+       numero_nfse, data_pagamento, ordem_bancaria, valor, valor_liquido
+  FROM api_prontocardio.documentos_financeiros_ipm
+""")
+SQL_VERSAO_IPM = text("""
+SELECT max(lido_em)::text FROM api_prontocardio.documentos_financeiros_ipm_leituras
+""")
+
+
+def fluxo_ipm(postgres) -> FluxoIpm:
+    tabelas = postgres.execute(SQL_TABELAS_IPM).mappings().first() or {}
+    relatorios, documentos, notas = [], [], []
+    if tabelas.get('relatorios'):
+        relatorios = postgres.execute(SQL_RELATORIOS_IPM).mappings().all()
+    if tabelas.get('documentos'):
+        documentos = postgres.execute(SQL_DOCUMENTOS_IPM).mappings().all()
+    if documentos:
+        notas = _notas_do_tomador(postgres, TOMADOR_IPM)
+    return FluxoIpm(CD_CONVENIO_IPM, relatorios, documentos, notas)
 
 
 def vinculos_gravados(postgres) -> dict[int, dict]:
@@ -606,7 +653,11 @@ FLUXO_TTL_SEGUNDOS = 300
 
 def versao_dos_dados(postgres):
     try:
-        return tuple(postgres.execute(SQL_VERSAO_FLUXO).one())
+        versao = tuple(postgres.execute(SQL_VERSAO_FLUXO).one())
+        tabelas = postgres.execute(SQL_TABELAS_IPM).mappings().first() or {}
+        if tabelas.get('leituras'):
+            versao += tuple(postgres.execute(SQL_VERSAO_IPM).one())
+        return versao
     except Exception:  # noqa: BLE001 - sem versão, o fluxo é remontado
         postgres.rollback()
         return None
@@ -638,11 +689,12 @@ _cache_fluxo = _CacheFluxo()
 
 def montar_fluxo(
     remessas, portal, vinculos, hoje, notas_grupo=None, configs=None,
-    notas_portal=None, senhas=None,
+    notas_portal=None, senhas=None, ipm=None,
 ):
     """Todos os itens do fluxo (sem filtro).
 
     ``senhas``: cd_remessa -> senhas das guias no MV (casamento pela guia).
+    ``ipm``: FluxoIpm com os processos e documentos do SPU.
     """
     senhas = senhas or {}
     remessas = [
@@ -665,6 +717,8 @@ def montar_fluxo(
                 numeros_vinculados,
             )
         )
+    if ipm:
+        ipm.preparar(remessas, vinculos, sugestoes)
     nups_dos_processos = {
         processo: nota['nup']
         for processo, nota in (notas_portal or {}).items()
@@ -678,6 +732,7 @@ def montar_fluxo(
             hoje,
             notas_grupo,
             nups_dos_processos,
+            ipm.notas if ipm and r['cd_convenio'] == ipm.cd_convenio else None,
         )
         for r in remessas
     ]
@@ -686,6 +741,8 @@ def montar_fluxo(
             item['protocolo_planilha'] = sugestoes_planilha.get(
                 item['cd_remessa']
             )
+    if ipm:
+        notas_portal = ipm.concluir(itens, notas_portal)
     bases = bases_das_remessas(itens)
     ratear_nfs(itens, bases, configs)
     itens = aplicar_estimativa(
@@ -796,6 +853,7 @@ def fluxo_montado(oracle, postgres) -> tuple[list[dict], list[dict]]:
             retencoes_configuradas(postgres),
             notas_do_portal(postgres),
             senhas,
+            fluxo_ipm(postgres),
         ),
     )
     return remessas, todos

@@ -32,6 +32,12 @@ HOJE = date(2026, 11, 24)
 OUT = date(2026, 10, 1)
 
 
+@pytest.fixture(autouse=True)
+def _sem_ipm(monkeypatch):
+    """Os documentos do SPU têm testes próprios (test_contas_receber_ipm)."""
+    monkeypatch.setattr(rota, 'fluxo_ipm', lambda _p: None)
+
+
 def _remessa(
     cd, valor, competencia=OUT, convenio=46, fechamento=date(2026, 11, 3)
 ):
