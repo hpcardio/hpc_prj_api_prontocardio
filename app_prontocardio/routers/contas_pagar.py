@@ -130,11 +130,25 @@ END"""
 SEM_CADASTRO_PREFIX = 'sem-cadastro-'
 # MV account classification (CON_PAG.CD_CLASS_CONTA_FNFI); most are empty.
 SEM_CLASSIFICACAO = 'SEM_CLASSIFICACAO'
+# The filter takes one or more classifications separated by "|" (MV names
+# have no "|"); a title matches when its classification is in the list.
+SEPARADOR_CLASSIFICACAO = '|'
 FILTRO_CLASSIFICACAO_SQL = (
-    "(:classificacao IS NULL OR NVL(p.classificacao, '"
-    + SEM_CLASSIFICACAO
-    + "') = :classificacao)"
+    "(:classificacao IS NULL OR INSTR('|' || :classificacao || '|', "
+    "'|' || NVL(p.classificacao, '" + SEM_CLASSIFICACAO + "') || '|') > 0)"
 )
+
+
+def _normalizar_classificacoes(valor: str | None) -> str | None:
+    """Canonical "A|B" (sorted, no blanks or repeats) or None for all."""
+    nomes = sorted({
+        nome.strip()
+        for nome in (valor or '').split(SEPARADOR_CLASSIFICACAO)
+        if nome.strip()
+    })
+    return SEPARADOR_CLASSIFICACAO.join(nomes) or None
+
+
 # Purchase-order provisions (MV "Previsao de Materiais": every one is tied to
 # PREVISAO.CD_ORD_COM). Operacao hides them on request; document provisions
 # ("Geradas pela Previsao") stay.
@@ -1343,7 +1357,7 @@ def listar_contas_pagar(
     ordenar: Literal['prioridade', 'maior_valor_vencido'] = 'prioridade',
     incluir_opcoes: bool = False,
     incluir_titulos: bool = True,
-    classificacao: Annotated[str | None, Query(max_length=100)] = None,
+    classificacao: Annotated[str | None, Query(max_length=2000)] = None,
     incluir_pagos: bool = False,
     componente: Literal[
         'a_pagar',
@@ -1358,7 +1372,7 @@ def listar_contas_pagar(
     vencidos_dia_anterior: bool = False,
     excluir_provisoes_oc: bool = False,
 ):
-    classificacao = (classificacao or '').strip() or None
+    classificacao = _normalizar_classificacoes(classificacao)
     if data_inicio and data_fim and data_inicio > data_fim:
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
@@ -2097,9 +2111,9 @@ def consultar_matriz(
     faixa_atraso: Literal['todos', '1', '2', '3', '4', '5'] = 'todos',
     fornecedores_ids: Annotated[str | None, Query(max_length=50000)] = None,
     quadrante: Annotated[int | None, Query(ge=1, le=25)] = None,
-    classificacao: Annotated[str | None, Query(max_length=100)] = None,
+    classificacao: Annotated[str | None, Query(max_length=2000)] = None,
 ):
-    classificacao = (classificacao or '').strip() or None
+    classificacao = _normalizar_classificacoes(classificacao)
     competencia = (competencia or _hoje_hospital()).replace(day=1)
     if data_inicio and data_fim and data_inicio > data_fim:
         raise HTTPException(

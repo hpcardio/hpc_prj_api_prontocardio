@@ -5,6 +5,8 @@ from decimal import Decimal
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy import text as sql_text
 
 from app_prontocardio.routers import contas_pagar as cp
 from tests.routers.test_contas_pagar import FakeSession
@@ -324,3 +326,71 @@ def test_titles_bring_the_mv_spreadsheet_fields(data, monkeypatch):
     assert exported['valor_desconto'] == '10.50'
     assert exported['valor_acrescimo'] is None
     assert exported['valor_honrado_oracle'] == '40.00'
+
+
+def test_classification_filter_accepts_several_values():
+    assert cp._normalizar_classificacoes(None) is None
+    assert cp._normalizar_classificacoes(' | ') is None
+    assert (
+        cp._normalizar_classificacoes(' CORRENTE EM ACORDO |ACORDO|ACORDO')
+        == 'ACORDO|CORRENTE EM ACORDO'
+    )
+
+
+def test_listing_passes_every_selected_classification(data, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        cp, '_consultar_oracle', lambda s, **k: calls.append(k) or []
+    )
+    monkeypatch.setattr(cp, '_registrar_snapshot', lambda *a: None)
+    cp.listar_contas_pagar(
+        None,
+        FakeSession([]),
+        None,
+        page=1,
+        page_size=20,
+        exportar=False,
+        classificacao='CORRENTE EM ACORDO|ACORDO',
+    )
+    assert calls
+    assert all(
+        k.get('classificacao') == 'ACORDO|CORRENTE EM ACORDO' for k in calls
+    )
+
+
+def test_classification_sql_matches_whole_names_only():
+    engine = create_engine('sqlite://')
+    with engine.connect() as conn:
+        conn.connection.driver_connection.create_function(
+            'NVL',
+            2,
+            lambda valor, padrao: valor if valor is not None else padrao,
+        )
+        conn.execute(
+            sql_text('CREATE TABLE p (id INTEGER, classificacao TEXT)')
+        )
+        conn.execute(
+            sql_text(
+                "INSERT INTO p VALUES (1, 'ACORDO'),"
+                " (2, 'CORRENTE EM ACORDO'), (3, NULL), (4, 'MEDICOS')"
+            )
+        )
+
+        def ids(valor):
+            return [
+                r[0]
+                for r in conn.execute(
+                    sql_text(
+                        'SELECT id FROM p WHERE '
+                        + cp.FILTRO_CLASSIFICACAO_SQL
+                        + ' ORDER BY id'
+                    ),
+                    {'classificacao': cp._normalizar_classificacoes(valor)},
+                )
+            ]
+
+        assert ids(None) == [1, 2, 3, 4]
+        assert ids('ACORDO') == [1]
+        assert ids('CORRENTE EM ACORDO') == [2]
+        assert ids('ACORDO|' + cp.SEM_CLASSIFICACAO) == [1, 3]
+        assert ids('EM ACORDO') == []
