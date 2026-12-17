@@ -1007,6 +1007,44 @@ def test_post_de_linha_presa_a_outro_lancamento_migra_o_vinculo(
     assert linha.registro_glosa_id == recurso.id
 
 
+def test_linha_presa_a_glosa_original_do_mesmo_lancamento_vai_ao_recurso(
+    session,
+    usuario_teste,
+):
+    # Conta 24829 (IPM): as linhas dos vários dias do medicamento ficaram na
+    # glosa original de um lançamento que já tem recurso. Registrar o recurso
+    # numa dessas linhas reaproveita o recurso do lançamento e leva a linha.
+    original = _glosa_sem_tratativa(session, usuario_teste, 51)
+    linha = _linha_do_demonstrativo(
+        session, 'linha-mesmo-lancamento', original
+    )
+    outra = _linha_do_demonstrativo(session, 'linha-outro-dia', original)
+    recurso = registrar_glosa(
+        RegistroGlosaCreate(**registro_glosa_payload(cd_lancamento=51)),
+        usuario_teste,
+        session,
+    )
+    assert recurso.id != original.id
+
+    gravado = registrar_glosa(
+        RegistroGlosaCreate(
+            **registro_glosa_payload(
+                cd_lancamento=51,
+                demonstrativo_id_registro=linha.id_registro,
+            )
+        ),
+        usuario_teste,
+        session,
+    )
+
+    session.refresh(linha)
+    session.refresh(outra)
+    assert gravado.id == recurso.id
+    assert linha.registro_glosa_id == recurso.id
+    assert outra.registro_glosa_id == original.id
+    assert original.valor_recursado is None
+
+
 def test_linha_de_glosa_ja_tratada_em_outro_lancamento_nao_migra(
     session,
     usuario_teste,

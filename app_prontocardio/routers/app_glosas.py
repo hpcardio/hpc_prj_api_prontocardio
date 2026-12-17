@@ -242,21 +242,21 @@ def _vinculo_de_outro_lancamento_da_conta(
     vinculo: RegistroGlosaDemonstrativoIpm,
     registro_destino: RegistroGlosa,
 ) -> bool:
-    """A linha do demonstrativo está presa à glosa de outro lançamento.
+    """A linha do demonstrativo está presa à glosa original de outro registro.
 
     O mesmo item glosado em dias diferentes (ex.: um medicamento por dia)
     vira um lançamento por dia no MV, mas a importação do demonstrativo pode
     ter ligado todas as linhas à glosa de um só lançamento. A linha pode
-    passar para a glosa do lançamento em que a tela a mostra se a glosa atual
-    é da mesma remessa, atendimento, conta e motivo e ainda não tem
-    tratativa (recurso ou acato) própria.
+    passar para a tratativa em que a tela a mostra se a glosa atual é da
+    mesma remessa, atendimento, conta e motivo e ainda não tem tratativa
+    (recurso ou acato) própria. Vale também no mesmo lançamento: a linha
+    presa à glosa original vai para o recurso que ele já tem (conta 24829).
     """
     atual = session.get(RegistroGlosa, vinculo.registro_glosa_id)
     if atual is None or atual.valor_recursado is not None:
         return False
     return (
-        atual.cd_lancamento != registro_destino.cd_lancamento
-        and atual.cd_remessa == registro_destino.cd_remessa
+        atual.cd_remessa == registro_destino.cd_remessa
         and atual.cd_atendimento == registro_destino.cd_atendimento
         and atual.conta == registro_destino.conta
         and atual.motivo_glosa == registro_destino.motivo_glosa
