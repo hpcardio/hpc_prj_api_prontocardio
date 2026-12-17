@@ -87,6 +87,7 @@ from app_prontocardio.services import (
 )
 from app_prontocardio.services.importacao_glosas_ipm import (
     indexar_itens_oracle,
+    itens_oracle_das_linhas,
     normalizar_carteira,
     normalizar_texto,
     resolver_correspondencia_item_oracle,
@@ -5710,8 +5711,10 @@ def _pacientes_demonstrativo_conciliado(  # noqa: PLR0911, PLR0912, PLR0913, PLR
         {int(cd_remessa)},
     )
     itens_com_tratativas = []
-    for demonstrativo, correspondencia in correspondencias:
-        origem = correspondencia.itens[0]
+    origens = itens_oracle_das_linhas(correspondencias)
+    for (demonstrativo, correspondencia), origem in zip(
+        correspondencias, origens
+    ):
         codigo_glosa = str(
             demonstrativo.get('codigo_glosa') or ''
         ).strip()
@@ -7191,8 +7194,10 @@ def _cards_demonstrativo_processos_abertos(  # noqa: PLR0912, PLR0913, PLR0915
             continue
 
         itens_com_tratativas = []
-        for demonstrativo, correspondencia in linhas:
-            item_oracle = correspondencia.itens[0]
+        itens_oracle = itens_oracle_das_linhas(linhas)
+        for (demonstrativo, correspondencia), item_oracle in zip(
+            linhas, itens_oracle
+        ):
             item = _item_demonstrativo_follow_up(
                 demonstrativo,
                 item_oracle,

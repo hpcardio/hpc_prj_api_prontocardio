@@ -34,6 +34,7 @@ from app_prontocardio.services.importacao_glosas_ipm import (
     classificar_demonstrativos_sem_processo_por_oracle,
     indexar_itens_oracle,
     indexar_processos,
+    itens_oracle_das_linhas,
     normalizar_carteira,
     normalizar_competencia,
     normalizar_competencia_mensal,
@@ -445,6 +446,109 @@ def test_data_exata_refina_lancamentos_da_mesma_conta_e_guia():
     )
     assert correspondencia.resolucao is not None
     assert correspondencia.resolucao.cd_lancamento == lancamento_esperado
+
+
+def test_linhas_de_dia_com_dois_lancamentos_ficam_com_lancamentos_distintos():
+    """Medicamento dado duas vezes no dia: cada linha com um lançamento.
+
+    O casamento por dia fica ambíguo (dois lançamentos) e cai na guia,
+    que devolve todos os lançamentos da conta. Antes as duas linhas do dia
+    ficavam com o primeiro lançamento da guia, de outro dia.
+    """
+    item_base = {
+        'cd_remessa': 19001,
+        'cd_reg': 501,
+        'nr_guia': 'GUIA-9',
+        'cd_pro_fat': '90000001',
+        'cd_tuss': '90000001',
+        'nr_carteira': '1000000001',
+        'vl_total_conta': Decimal('0.50'),
+        'qt_lancamento': Decimal('1'),
+        'dt_competencia': date(2026, 7, 1),
+    }
+    lancamentos = [
+        (25, date(2026, 7, 11)),
+        (132, date(2026, 7, 14)),
+        (142, date(2026, 7, 14)),
+        (160, date(2026, 7, 15)),
+    ]
+    indices = indexar_itens_oracle([
+        {**item_base, 'cd_lancamento': lancamento, 'dt_lancamento': dia}
+        for lancamento, dia in lancamentos
+    ])
+    linhas = [
+        demonstrativo(
+            id_registro=f'linha-{indice}',
+            numero_guia_senha='GUIA-9',
+            codigo_servico='90000001',
+            codigo_beneficiario='1000000001',
+            data_realizacao=dia,
+        )
+        for indice, dia in enumerate([
+            date(2026, 7, 14),
+            date(2026, 7, 11),
+            date(2026, 7, 14),
+            date(2026, 7, 15),
+        ])
+    ]
+    correspondencias = [
+        (
+            linha,
+            resolver_correspondencia_item_oracle(
+                linha,
+                indices,
+                cd_remessa_esperada=19001,
+            ),
+        )
+        for linha in linhas
+    ]
+    assert [c.status for _, c in correspondencias] == [
+        'conta_unica',
+        'item_unico',
+        'conta_unica',
+        'item_unico',
+    ]
+    assert correspondencias[0][1].itens[0]['cd_lancamento'] == 25  # noqa: PLR2004
+
+    escolhidos = itens_oracle_das_linhas(correspondencias)
+
+    assert [item['cd_lancamento'] for item in escolhidos] == [
+        132,
+        25,
+        142,
+        160,
+    ]
+
+
+def test_linha_sem_lancamento_do_dia_mantem_o_primeiro_da_guia():
+    item_base = {
+        'cd_remessa': 19001,
+        'cd_reg': 501,
+        'nr_guia': 'GUIA-9',
+        'cd_pro_fat': '90000001',
+        'cd_tuss': '90000001',
+        'nr_carteira': '1000000001',
+        'vl_total_conta': Decimal('0.50'),
+        'dt_competencia': date(2026, 7, 1),
+    }
+    indices = indexar_itens_oracle([
+        {**item_base, 'cd_lancamento': 25, 'dt_lancamento': date(2026, 7, 11)},
+        {**item_base, 'cd_lancamento': 50, 'dt_lancamento': date(2026, 7, 12)},
+    ])
+    linha = demonstrativo(
+        numero_guia_senha='GUIA-9',
+        codigo_servico='90000001',
+        codigo_beneficiario='1000000001',
+        data_realizacao=date(2026, 7, 20),
+    )
+    correspondencia = resolver_correspondencia_item_oracle(
+        linha, indices, cd_remessa_esperada=19001
+    )
+    assert correspondencia.status == 'conta_unica'
+
+    escolhidos = itens_oracle_das_linhas([(linha, correspondencia)])
+
+    assert escolhidos == [correspondencia.itens[0]]
 
 
 def test_data_guia_servico_e_quantidade_recuperam_honorario_consolidado():

@@ -853,6 +853,59 @@ def resolver_correspondencia_item_oracle(  # noqa: PLR0912
     )
 
 
+def itens_oracle_das_linhas(
+    correspondencias: Iterable[tuple[Mapping, CorrespondenciaItemOracle]],
+) -> list[Mapping]:
+    """Lançamento do MV de cada linha do demonstrativo, sem repetir.
+
+    Quando o casamento devolve vários lançamentos da mesma conta (por
+    exemplo, um medicamento dado duas vezes no mesmo dia), a linha fica com
+    um lançamento do dia dela ainda não usado por outra linha. Antes ficava
+    com o primeiro lançamento da guia: várias linhas de dias diferentes
+    caíam num só lançamento, dividiam a tratativa dele e o registro de
+    recurso por essas linhas esbarrava na quantidade do lançamento.
+    """
+    correspondencias = list(correspondencias)
+
+    def chave(item: Mapping) -> tuple[int, int]:
+        return int(item['cd_reg']), int(item['cd_lancamento'])
+
+    usados = {
+        chave(correspondencia.itens[0])
+        for _linha, correspondencia in correspondencias
+        if correspondencia.status == 'item_unico' and correspondencia.itens
+    }
+    escolhidos: list[Mapping] = []
+    for linha, correspondencia in correspondencias:
+        primeiro = correspondencia.itens[0]
+        if correspondencia.status != 'conta_unica':
+            escolhidos.append(primeiro)
+            continue
+        dia = normalizar_data(linha.get('data_realizacao'))
+        do_dia = sorted(
+            (
+                item
+                for item in correspondencia.itens
+                if dia is not None
+                and normalizar_data(item.get('dt_lancamento')) == dia
+            ),
+            key=lambda item: (
+                normalizar_data(item.get('dt_lancamento')),
+                int(item['cd_lancamento']),
+            ),
+        )
+        if not do_dia:
+            escolhidos.append(primeiro)
+            continue
+        livre = next(
+            (item for item in do_dia if chave(item) not in usados),
+            do_dia[0],
+        )
+        usados.add(chave(livre))
+        escolhidos.append(livre)
+    return escolhidos
+
+
 def classificar_demonstrativos_sem_processo_por_oracle(
     demonstrativos: Iterable[Mapping],
     indices_itens_oracle: IndicesItensOracle,
