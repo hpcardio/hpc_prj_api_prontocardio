@@ -251,20 +251,26 @@ def _contem(coluna: str, trecho: str) -> str:
     return f"INSTR({_normalizado_sql(coluna)}, '{trecho}') > 0"
 
 
-def colunas_sql(classificacao: str, observacao: str) -> str:
+def colunas_sql(
+    classificacao: str, observacao: str, ignorar: str = '1 = 0'
+) -> str:
     """Três indicadores 0/1 por parcela, cada regex avaliada uma vez.
 
-    O INSTR antes da regex é só atalho: sem "ACORDO"/"REPARCEL" no texto
-    nenhuma das regex casa.
+    ``ignorar``: condição em que a parcela nem passa pelas regras (fica 0),
+    como as quitadas, de saldo zero. O INSTR antes da regex é só atalho: sem
+    "ACORDO"/"REPARCEL" no texto nenhuma das regex casa.
     """
-    return f"""CASE WHEN NOT ({_contem(classificacao, 'ACORDO')}) THEN 0
+    return f"""CASE WHEN {ignorar} THEN 0
+                WHEN NOT ({_contem(classificacao, 'ACORDO')}) THEN 0
                 WHEN {_regex(classificacao, _PALAVRA_ACORDOS)}
                 THEN 1 ELSE 0 END AS acordo_classe,
-           CASE WHEN NOT ({_contem(observacao, 'ACORDO')}
+           CASE WHEN {ignorar} THEN 0
+                WHEN NOT ({_contem(observacao, 'ACORDO')}
                           OR {_contem(observacao, 'REPARCEL')}) THEN 0
                 WHEN {_regex(observacao, _PALAVRA_OU_REPARCEL)}
                 THEN 1 ELSE 0 END AS obs_indica,
-           CASE WHEN NOT ({_contem(observacao, 'ACORDO')}) THEN 0
+           CASE WHEN {ignorar} THEN 0
+                WHEN NOT ({_contem(observacao, 'ACORDO')}) THEN 0
                 WHEN {_regex(observacao, _CONFLITO.pattern)}
                 THEN 1 ELSE 0 END AS obs_conflito"""
 

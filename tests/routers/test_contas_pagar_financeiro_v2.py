@@ -337,8 +337,22 @@ def test_fornecedor_sem_campos_v2_continua_valido(monkeypatch):
 
 def test_consulta_de_fornecedores_calcula_os_grupos_v2():
     sql = contas_pagar.ORACLE_FORNECEDORES_QUERY.text
-    assert 'MAX(v.observacao) AS observacao' in sql
-    assert financeiro_v2.colunas_sql('p.classificacao', 'p.observacao') in sql
+    # A observação vem de CON_PAG pela chave (a view usa DS_OBSERVACAO),
+    # não agregada em todas as linhas da view; quitadas não passam pelas
+    # regras.
+    assert 'MAX(v.observacao)' not in sql
+    assert (
+        'LEFT JOIN dbamv.CON_PAG obs ON obs.cd_con_pag = p.codigo_contas_pagar'
+        in sql
+    )
+    assert (
+        financeiro_v2.colunas_sql(
+            'p.classificacao',
+            'obs.ds_observacao',
+            ignorar="p.tipo_quitacao = 'quitado'",
+        )
+        in sql
+    )
     assert financeiro_v2.ACORDO_V2_SQL in sql
     assert financeiro_v2.CONFLITO_V2_SQL in sql
     for campo in (
