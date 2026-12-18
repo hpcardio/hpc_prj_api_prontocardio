@@ -25,6 +25,7 @@ from app_prontocardio.payables_priority import (
     classification,
 )
 from app_prontocardio.security import valida_token_usuario_atual
+from app_prontocardio.services import financeiro_v2
 from app_prontocardio.services.cache_mv import (
     cache_contas_pagar,
     chave_da_consulta,
@@ -154,7 +155,7 @@ def _normalizar_classificacoes(valor: str | None) -> str | None:
 # ("Geradas pela Previsao") stay.
 PROCESSO_PROVISAO_OC = 'Contas a Pagar de Previsão de Materiais'
 FILTRO_PROVISAO_OC_SQL = (
-    "(:excluir_provisoes_oc = 0"
+    '(:excluir_provisoes_oc = 0'
     " OR NVL(p.processo_provisao, '-') <> :processo_provisao_oc)"
 )
 
@@ -303,6 +304,7 @@ parcelas AS (
            MAX(v.tipo_de_quitacao) AS tipo_quitacao,
            MAX(v.classificacao) AS classificacao,
            MAX(v.descricao_do_processo_prov) AS processo_provisao,
+           MAX(v.observacao) AS observacao,
            MAX(a.vencimento_original) AS vencimento_original
       FROM dbamv.HPC_V_CONTAS_A_PAGAR v
       LEFT JOIN acordos a ON a.cd_itcon_pag = v.codigo_parcela_pk
@@ -315,6 +317,9 @@ saldos AS (
            p.nome_fornecedor,
            p.data_vencimento,
            p.vencimento_original,
+           -- Financeiro v2 (services/financeiro_v2.py): acordo pela
+           -- classificação ou pela observação do MV.
+           {financeiro_v2.colunas_sql('p.classificacao', 'p.observacao')},
            -- Paid titles only make the supplier listable: every amount
            -- below counts open titles alone.
            CASE WHEN p.tipo_quitacao = 'quitado' THEN 0
@@ -359,8 +364,27 @@ SELECT codigo_fornecedor,
        SUM(CASE WHEN data_vencimento = TRUNC(SYSDATE) - 1 THEN saldo ELSE 0 END) AS vencidos_dia_anterior,
        COUNT(CASE WHEN data_vencimento < TRUNC(SYSDATE) AND saldo > 0 THEN 1 END) AS titulos_vencidos,
        COUNT(CASE WHEN data_vencimento >= TRUNC(SYSDATE) AND vencimento_original IS NULL
-                   AND saldo > 0 THEN 1 END) AS titulos_correntes
-  FROM saldos
+                   AND saldo > 0 THEN 1 END) AS titulos_correntes,
+       -- Financeiro v2: quatro grupos sem sobreposição (data do hospital).
+       SUM(CASE WHEN acordo_v2 = 0 AND data_vencimento < :hoje THEN saldo ELSE 0 END) AS valor_vencidos_sem_acordo_v2,
+       SUM(CASE WHEN acordo_v2 = 1 THEN saldo ELSE 0 END) AS valor_acordos_v2,
+       SUM(CASE WHEN acordo_v2 = 1 AND data_vencimento < :hoje THEN saldo ELSE 0 END) AS valor_acordos_vencidos_v2,
+       SUM(CASE WHEN acordo_v2 = 1 AND data_vencimento >= :hoje THEN saldo ELSE 0 END) AS valor_acordos_a_vencer_v2,
+       SUM(CASE WHEN acordo_v2 = 1 AND data_vencimento IS NULL THEN saldo ELSE 0 END) AS valor_acordos_sem_venc_v2,
+       SUM(CASE WHEN acordo_v2 = 1 AND acordo_classe = 0 THEN saldo ELSE 0 END) AS valor_acordos_so_observacao_v2,
+       SUM(CASE WHEN conflito_v2 = 1 OR (acordo_v2 = 1 AND acordo_classe = 0) THEN saldo ELSE 0 END) AS valor_pendencia_classif_v2,
+       SUM(CASE WHEN acordo_v2 = 0 AND data_vencimento >= :hoje THEN saldo ELSE 0 END) AS valor_demais_a_vencer_v2,
+       SUM(CASE WHEN acordo_v2 = 0 AND data_vencimento IS NULL THEN saldo ELSE 0 END) AS valor_sem_vencimento_v2,
+       COUNT(CASE WHEN acordo_v2 = 0 AND data_vencimento < :hoje AND saldo > 0 THEN 1 END) AS titulos_vencidos_sem_acordo_v2,
+       COUNT(CASE WHEN acordo_v2 = 1 AND saldo > 0 THEN 1 END) AS titulos_acordos_v2,
+       COUNT(CASE WHEN acordo_v2 = 0 AND data_vencimento >= :hoje AND saldo > 0 THEN 1 END) AS titulos_demais_a_vencer_v2,
+       COUNT(CASE WHEN acordo_v2 = 0 AND data_vencimento IS NULL AND saldo > 0 THEN 1 END) AS titulos_sem_vencimento_v2
+  FROM (
+       SELECT s.*,
+              {financeiro_v2.ACORDO_V2_SQL} AS acordo_v2,
+              {financeiro_v2.CONFLITO_V2_SQL} AS conflito_v2
+         FROM saldos s
+  )
  GROUP BY codigo_fornecedor, referencia_sem_cadastro
 HAVING SUM(saldo) > 0 OR :incluir_pagos = 1
 """)
@@ -523,8 +547,8 @@ def _trocar(sql: str, trecho: str, novo: str = '') -> str:
 def _titulos_sem_filtro_fornecedor(sql: str) -> str:
     """Só os títulos: sem fornecedor, pagamentos, acordos e ordenação."""
     inicio = sql.index(_FILTRO_FORNECEDORES_TITULOS)
-    sql = sql[:inicio] + sql[sql.index(_GROUP_BY_TITULOS):]
-    sql = 'WITH ' + sql[sql.index('parcelas AS (\n'):]
+    sql = sql[:inicio] + sql[sql.index(_GROUP_BY_TITULOS) :]
+    sql = 'WITH ' + sql[sql.index('parcelas AS (\n') :]
     for trecho in (
         '           MAX(a.vencimento_original) AS vencimento_original,\n'
         '           MAX(a.data_acordo) AS data_acordo,\n'
@@ -545,7 +569,7 @@ def _titulos_sem_filtro_fornecedor(sql: str) -> str:
 
 def _pagamentos_de_todos(sql: str) -> str:
     inicio = sql.index('pagamentos_distintos AS (\n')
-    blocos = sql[inicio:sql.index('parcelas AS (\n')].rstrip().rstrip(',')
+    blocos = sql[inicio : sql.index('parcelas AS (\n')].rstrip().rstrip(',')
     return (
         f'WITH {blocos}\n'
         'SELECT codigo_parcela_pk, valor_pago, pagamentos_mv FROM pagamentos'
@@ -678,6 +702,14 @@ def _consultar_oracle(
             ),
             'titulos_vencidos': int(row['titulos_vencidos'] or 0),
             'titulos_correntes': int(row['titulos_correntes'] or 0),
+            **{
+                campo: _decimal(row.get(campo))
+                for campo in financeiro_v2.CAMPOS_FORNECEDOR
+            },
+            **{
+                campo: int(row.get(campo) or 0)
+                for campo in financeiro_v2.CONTAGENS_FORNECEDOR
+            },
             'titulos': [],
         })
     return resultado
@@ -685,6 +717,7 @@ def _consultar_oracle(
 
 def _ler_titulos_todos(session: Session, filtros: dict) -> list[dict]:
     """Linhas de ORACLE_TITULOS_QUERY para todos os fornecedores."""
+
     def ler(consulta, parametros):
         return read_payables_rows(
             session,
@@ -698,8 +731,7 @@ def _ler_titulos_todos(session: Session, filtros: dict) -> list[dict]:
         for row in ler(ORACLE_PAGAMENTOS_TODOS_QUERY, {})
     }
     acordos = {
-        row['cd_itcon_pag']: row
-        for row in ler(ORACLE_ACORDOS_TODOS_QUERY, {})
+        row['cd_itcon_pag']: row for row in ler(ORACLE_ACORDOS_TODOS_QUERY, {})
     }
     linhas = []
     for titulo in titulos:
@@ -746,7 +778,8 @@ def _consultar_titulos_oracle(
             ]
         else:
             codigos = [
-                codigo for codigo in codigos_fornecedor
+                codigo
+                for codigo in codigos_fornecedor
                 if isinstance(codigo, int)
             ]
             referencias = [
@@ -930,6 +963,7 @@ def _agrupar_fornecedores(
                 'titulos_correntes': 0,
                 'saldo_a_pagar': Decimal('0'),
                 'valor_a_pagar_ate_hoje': Decimal('0'),
+                **financeiro_v2.totais_vazios(),
                 'titulos': [],
             },
         )
@@ -944,6 +978,16 @@ def _agrupar_fornecedores(
             fornecedor['dias_atraso'] = max(
                 fornecedor['dias_atraso'], dias_vencidos
             )
+        titulo.update(
+            financeiro_v2.classificar_titulo(
+                saldo,
+                vencimento,
+                titulo.get('classificacao'),
+                titulo.get('observacao'),
+                hoje,
+            )
+        )
+        financeiro_v2.somar_titulo(fornecedor, titulo, saldo)
         em_acordo = _em_acordo_a_vencer(titulo, hoje)
         titulo['situacao_acordo'] = (
             None
@@ -988,9 +1032,10 @@ def _agrupar_fornecedores(
 
 def _fornecedor_compoe(item, componente, vencidos_dia_anterior):
     """Whether the supplier contributes to the selected summary card."""
-    if vencidos_dia_anterior and item.get(
-        'vencidos_dia_anterior', Decimal('0')
-    ) <= 0:
+    if (
+        vencidos_dia_anterior
+        and item.get('vencidos_dia_anterior', Decimal('0')) <= 0
+    ):
         return False
     campo = {
         'a_pagar': 'valor_a_pagar_ate_hoje',
@@ -1000,6 +1045,9 @@ def _fornecedor_compoe(item, componente, vencidos_dia_anterior):
         'novos_7d': 'novos_vencidos_7d',
         'pagar_agora': 'pagamento_imediato',
         'saldo_negociar': 'saldo_negociar',
+        'vencidos_sem_acordo': 'valor_vencidos_sem_acordo_v2',
+        'acordos': 'valor_acordos_v2',
+        'demais_a_vencer': 'valor_demais_a_vencer_v2',
     }.get(componente)
     return campo is None or item[campo] > 0
 
@@ -1029,6 +1077,11 @@ def _titulos_do_componente(titulos, componente, vencidos_dia_anterior):
             vencido(t) and t['data_vencimento'] >= hoje - timedelta(days=6)
         ),
         'saldo_negociar': vencido,
+        # Financeiro v2: o grupo vem do próprio título.
+        **{
+            grupo: lambda t, grupo=grupo: t.get('grupo_financeiro_v2') == grupo
+            for grupo in ('vencidos_sem_acordo', 'acordos', 'demais_a_vencer')
+        },
     }
     # 'pagar_agora' is a supplier amount: every open title stays visible.
     regra = regras.get(componente, lambda t: True)
@@ -1367,6 +1420,9 @@ def listar_contas_pagar(
         'novos_7d',
         'pagar_agora',
         'saldo_negociar',
+        'vencidos_sem_acordo',
+        'acordos',
+        'demais_a_vencer',
     ]
     | None = None,
     vencidos_dia_anterior: bool = False,
@@ -1450,6 +1506,8 @@ def listar_contas_pagar(
             'titulos_correntes',
             'saldo_a_pagar',
             'valor_a_pagar_ate_hoje',
+            *financeiro_v2.CAMPOS_FORNECEDOR,
+            *financeiro_v2.CONTAGENS_FORNECEDOR,
         }
         for fornecedor in fornecedores:
             calculado = fornecedores_manuais.get(
@@ -1683,6 +1741,10 @@ def listar_contas_pagar(
                 item['pagamento_imediato']
             ),
             'saldo_negociar': _serializar_decimal(item['saldo_negociar']),
+            **{
+                campo: _serializar_decimal(item.get(campo) or Decimal('0'))
+                for campo in financeiro_v2.CAMPOS_FORNECEDOR
+            },
             'titulos': titulos_serializados,
         }
 
@@ -1706,6 +1768,8 @@ def listar_contas_pagar(
             for key, value in resumo.items()
         },
         'historico': historico,
+        # Vencidos sem acordos / Acordos: mesma base do resumo acima.
+        'financeiro_v2': financeiro_v2.resumo(vencidos, _hoje_hospital()),
         'gerado_em': _hoje_hospital().isoformat(),
     }
 
