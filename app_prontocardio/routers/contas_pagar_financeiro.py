@@ -41,6 +41,9 @@ from app_prontocardio.services.contas_pagar_desfazer import (
     planejar_desfazer,
 )
 from app_prontocardio.services.contas_pagar_importacao import ImportacaoFalhou
+from app_prontocardio.services.contas_pagar_importacao_entrada import (
+    MODO as MODO_ENTRADA_EXISTENTE,
+)
 from app_prontocardio.services.dias_uteis import prazo_minimo
 from app_prontocardio.services.payables_oficinas import somente_digitos
 
@@ -66,6 +69,7 @@ SQL_REGISTROS_DAS_NOTAS = text("""
 SELECT DISTINCT ON (r.prestador_cnpj, r.numero_nfse)
        r.prestador_cnpj, r.numero_nfse, r.status, r.cd_usuario_mv, r.cd_ent_serv, r.cd_con_pag, r.erro,
        r.concluido_em, r.desfeita_em, r.cd_usuario_mv_desfazer, r.motivo_desfazer,
+       r.plano -> 'escolhas' ->> 'modo' AS modo,
        u.nome AS importado_por_nome, d.nome AS desfeito_por_nome
   FROM api_prontocardio.contas_pagar_importacoes r
   LEFT JOIN api_prontocardio.usuarios_api u ON u.id = r.usuario_id
@@ -173,7 +177,7 @@ def conferencia_financeiro(
         resultado.append({
             **{k: item.get(k) for k in ('chave', 'prestador_cnpj', 'prestador', 'numero_nfse', 'codigo_verificacao',
                                         'data_emissao', 'empresa', 'cd_multi_empresa', 'ds_oficina', 'cd_setor', 'nm_setor',
-                                        'status_nfse', 'mv')},
+                                        'status_nfse', 'mv', 'entrada_mv')},
             'etapa': fase,
             'valor_servicos': servicos,
             'valor_retido': servicos - liquido,
@@ -184,7 +188,10 @@ def conferencia_financeiro(
             'pendencias': _pendencias_da_nota(item, bols) if fase == 'pendencia' else [],
             'importacao': registro,
             'pagamento': pagamento,
-            'pode_desfazer': fase == 'importada' and not (pagamento and pagamento['quitadas']),
+            # Entrada lançada pelo setor no MV: o Receita Certa só gerou o título;
+            # desfazer apagaria a entrada, então fica só pelo MV.
+            'pode_desfazer': fase == 'importada' and not (pagamento and pagamento['quitadas'])
+            and (registro or {}).get('modo') != MODO_ENTRADA_EXISTENTE,
         })
     resultado.sort(key=lambda i: (i['primeiro_vencimento'] or date.max, i['data_emissao'] or date.min))
     return {
@@ -205,6 +212,9 @@ def _preparar_desfazer(cnpj: str, numero: str, usuario, session, oracle) -> tupl
     registro = boletos_rota._importacao_registrada(session, cnpj, numero)
     if registro is None or registro['status'] != 'importada':
         raise HTTPException(HTTPStatus.CONFLICT, 'Só é possível desfazer importações feitas pelo Receita Certa.')
+    if registro.get('modo') == MODO_ENTRADA_EXISTENTE:
+        raise HTTPException(HTTPStatus.CONFLICT, 'A entrada desta nota foi lançada no MV pelo setor; o Receita Certa só '
+                            'gerou o título. Para desfazer, use a importação Mges → Fnfi no MV.')
     vinculo = _vinculo(session, usuario.id)
     if not vinculo['pode_gravar_no_mv']:
         raise HTTPException(HTTPStatus.PRECONDITION_FAILED, 'Entre com o seu login MV antes.')

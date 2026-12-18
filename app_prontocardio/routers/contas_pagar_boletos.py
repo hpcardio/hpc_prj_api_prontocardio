@@ -34,6 +34,7 @@ from app_prontocardio.routers.contas_pagar_nfse import (
     _gestor,
     _lancadas_mv,
     _regras,
+    entrada_sem_titulo,
     escopo_da_fila,
     nfse_cancelada,
     status_nfse,
@@ -44,6 +45,10 @@ from app_prontocardio.services.contas_pagar_importacao import (
     ImportacaoFalhou,
     executar_importacao,
     simular_importacao,
+)
+from app_prontocardio.services.contas_pagar_importacao_entrada import (
+    executar_importacao_entrada,
+    simular_importacao_entrada,
 )
 from app_prontocardio.services.dias_uteis import prazo_minimo
 from app_prontocardio.services.nfse_manuais import (
@@ -532,7 +537,8 @@ def envio_bloqueado(session, oracle, cnpj: str, numero: str) -> str | None:
             return ('O financeiro já importou esta nota para o MV. '
                     'Para desfazer, peça ao financeiro para desfazer a importação.')
     lancada = _lancadas_mv(oracle, [cnpj]).get((cnpj, _chave_documento(numero)))
-    if lancada:
+    # Entrada lançada no MV sem título: o financeiro ainda não importou.
+    if lancada and not entrada_sem_titulo(lancada):
         onde = ' e '.join(filter(None, [
             f"entrada {lancada['cd_ent_serv']}" if lancada.get('cd_ent_serv') else None,
             f"título {lancada['cd_con_pag']}" if lancada.get('cd_con_pag') else None,
@@ -629,7 +635,8 @@ SQL_TABELA_IMPORTACOES = text("SELECT to_regclass('api_prontocardio.contas_pagar
 
 SQL_IMPORTACAO_DA_NOTA = text("""
 SELECT id, status, cd_multi_empresa, usuario_id, cd_usuario_mv, cd_ent_serv, cd_con_pag, erro,
-       iniciado_em, concluido_em, desfeita_em, desfeita_por, cd_usuario_mv_desfazer, motivo_desfazer
+       iniciado_em, concluido_em, desfeita_em, desfeita_por, cd_usuario_mv_desfazer, motivo_desfazer,
+       plano -> 'escolhas' ->> 'modo' AS modo
   FROM api_prontocardio.contas_pagar_importacoes
  WHERE prestador_cnpj = :cnpj AND numero_nfse = :numero
  ORDER BY id DESC LIMIT 1
@@ -709,15 +716,24 @@ def _resumo_nota(nota: dict) -> dict:
                                      'valor_liquido_nfse', 'data_emissao', 'cd_multi_empresa', 'cd_oficina')}
 
 
+def _importador(oracle, cnpj: str, numero: str):
+    """(simular, executar) da nota: nova entrada, ou a entrada que já está no MV sem título."""
+    lancada = _lancadas_mv(oracle, [cnpj]).get((cnpj, _chave_documento(numero)))
+    if lancada is not None and entrada_sem_titulo(lancada):
+        return simular_importacao_entrada, executar_importacao_entrada
+    return simular_importacao, executar_importacao
+
+
 @router.post('/recebidas/{cnpj}/{numero}/importacao/simulacao')
 def simular_importacao_mv(cnpj: str, numero: str, usuario: AcessoFila, session: SessionPostgres,
                           oracle: SessionOracle, config: Config):
     """Mostra o que a importação gravaria no MV e o que impede a importação. Não grava nada."""
     cnpj = somente_digitos(cnpj)
     nota, boletos, vinculo = _preparar(cnpj, numero, usuario, session, oracle)
+    simular, _ = _importador(oracle, cnpj, numero)
     with _sessao(vinculo, usuario, config) as conexao:
         try:
-            resultado = simular_importacao(conexao.cursor(), nota=nota, boletos=boletos, agora=_agora())
+            resultado = simular(conexao.cursor(), nota=nota, boletos=boletos, agora=_agora())
         finally:
             conexao.rollback()  # a simulação nunca grava
     return {'nota': _resumo_nota(nota), 'status_nfse': nota['status_nfse'], 'simulacao': True,
@@ -738,6 +754,7 @@ def importar_mv(cnpj: str, numero: str, dados: ImportacaoInput, usuario: AcessoF
         raise HTTPException(HTTPStatus.SERVICE_UNAVAILABLE, 'A gravação no MV está desligada (CP_IMPORTACAO_MV_HABILITADA).')
     cnpj = somente_digitos(cnpj)
     nota, boletos, vinculo = _preparar(cnpj, numero, usuario, session, oracle)
+    simular, executar = _importador(oracle, cnpj, numero)
     for ddl in DDL_IMPORTACOES:
         session.execute(text(ddl))
     try:
@@ -753,13 +770,13 @@ def importar_mv(cnpj: str, numero: str, dados: ImportacaoInput, usuario: AcessoF
     resultado = None
     with _sessao(vinculo, usuario, config) as conexao:
         try:
-            resultado = simular_importacao(conexao.cursor(), nota=nota, boletos=boletos, agora=_agora())
+            resultado = simular(conexao.cursor(), nota=nota, boletos=boletos, agora=_agora())
             if not resultado['apta']:
                 raise HTTPException(HTTPStatus.CONFLICT, 'A nota deixou de estar apta: '
                                     + ' '.join(p['mensagem'] for p in resultado['pendencias']))
             if resultado['assinatura'] != dados.assinatura:
                 raise HTTPException(HTTPStatus.CONFLICT, 'Os dados mudaram desde a simulação. Simule de novo e confira antes de importar.')
-            ids = executar_importacao(conexao.cursor(), resultado)
+            ids = executar(conexao.cursor(), resultado)
             conexao.commit()
         except HTTPException:
             conexao.rollback()

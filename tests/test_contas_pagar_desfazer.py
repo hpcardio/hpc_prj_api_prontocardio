@@ -319,3 +319,15 @@ def test_devolvida_ao_setor_aparece_como_pendencia_com_o_motivo():
     pend = rota._pendencias_da_nota(item, [boleto])
     assert pend == ['Devolvida ao setor (importação desfeita): Boleto errado; o fornecedor vai reenviar. '
                     'Aguardando novo boleto do setor.']
+
+
+def test_importacao_de_entrada_lancada_pelo_setor_nao_se_desfaz_pelo_receita_certa(mv, monkeypatch):
+    registro = {**REGISTRO, 'modo': 'entrada_existente'}
+    monkeypatch.setattr(rota.boletos_rota, '_importacao_registrada', lambda *a: dict(registro))
+
+    with pytest.raises(HTTPException) as erro:
+        rota.previa_desfazer('63554067000198', '93125822', _usuario(), Sessao(), None, CONFIG)
+
+    assert erro.value.status_code == 409
+    assert 'lançada no MV pelo setor' in erro.value.detail
+    assert mv.eventos == []  # nem abre a sessão MV
