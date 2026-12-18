@@ -366,6 +366,7 @@ def mv_fake(monkeypatch):
     monkeypatch.setattr(rota, 'status_da_nota', lambda *a: 'NORMAL')
     monkeypatch.setattr(rota, '_vinculo', lambda *a: {'pode_gravar_no_mv': True, 'cd_usuario_mv': 'RH000938'})
     monkeypatch.setattr(rota.mv, 'sessao_mv', sessao)
+    monkeypatch.setattr(rota, '_lancadas_mv', lambda *a: {})  # nota ainda não lançada no MV
     return SimpleNamespace(eventos=eventos, estado=estado)
 
 

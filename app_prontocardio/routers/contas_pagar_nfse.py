@@ -572,9 +572,18 @@ def _notas_recebidas(session: Session, inicio: date) -> list:
     return session.execute(SQL_NFSE_RECEBIDAS, {'desde': inicio.isoformat()}).mappings().all()
 
 
+def entrada_sem_titulo(mv: dict | None) -> bool:
+    """Entrada de serviço lançada no MV e ainda não importada para o financeiro (sem título).
+
+    Essas notas seguem o ciclo do Receita Certa: o setor anexa os boletos e o
+    financeiro importa a entrada que já existe (``importacao_entrada``).
+    """
+    return mv is not None and bool(mv.get('cd_ent_serv')) and not mv.get('cd_con_pag')
+
+
 def _situacao_na_fila(mv: dict | None, status: str | None, status_regra: str) -> str:
     """Lançada no MV vale mais que o status do ISS (a tela mostra os dois)."""
-    if mv is not None:
+    if mv is not None and not entrada_sem_titulo(mv):
         return 'lancada'
     if nfse_cancelada(status):
         return 'cancelada'
@@ -598,7 +607,9 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
     ``pendente``: oficina definida, ainda sem entrada/título no MV e ainda
     não enviada ao financeiro (sem boleto ou com boleto divergente).
     ``a_classificar``: fornecedor sem regra possível (só o financeiro vê).
-    ``lancada``: já existe ENT_SERV ou CON_PAG no MV para fornecedor+número.
+    ``lancada``: já existe título (CON_PAG) no MV para fornecedor+número. Nota
+    com entrada (ENT_SERV) no MV mas ainda sem título segue como as demais
+    (pendente/pronta), com ``entrada_mv`` verdadeiro.
     ``pronta``: pendente com boleto(s) anexado(s) e sem divergência — os
     títulos que o financeiro pode importar.
     ``cancelada``: cancelada (ou substituída) no Emissor Nacional e ainda não lançada no MV.
@@ -741,6 +752,7 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
             } if resumo_boletos else None,
             'pronta': pronta,
             'lancada_pelo_receita_certa': (cnpj, nota['numero_nfse']) in importadas_rc,
+            'entrada_mv': entrada_sem_titulo(mv),
             'importacao_desfeita': desfeita,
             'devolvida': devolvida,
         })

@@ -72,7 +72,7 @@ REGRAS = [
      'qtd_entradas': 2, 'participacao': Decimal('1'), 'motivo': '2 de 2', 'usuario_id': 1, 'atualizado_em': None},
 ]
 LANCADAS_MV = [
-    {'cnpj': '33333333000133', 'nr_documento': '055', 'cd_ent_serv': 900, 'cd_con_pag': None, 'origem': 'ENT_SERV'},
+    {'cnpj': '33333333000133', 'nr_documento': '055', 'cd_ent_serv': 900, 'cd_con_pag': 901, 'origem': 'ENT_SERV'},
 ]
 
 
@@ -244,7 +244,7 @@ def test_filtro_por_data_usa_timestamp():
 def test_nota_lancada_sem_regra_nao_entra_no_grupo_a_classificar():
     sem_regra_lancada = {**NOTA_TI, 'prestador_cnpj': '44444444000144', 'numero_nfse': '7'}
     lancadas = LANCADAS_MV + [{'cnpj': '44444444000144', 'nr_documento': '7', 'cd_ent_serv': 1,
-                               'cd_con_pag': None, 'origem': 'ENT_SERV'}]
+                               'cd_con_pag': 2, 'origem': 'ENT_SERV'}]
     postgres = FakeSession([[True], [NOTA_NOVA, sem_regra_lancada], REGRAS])
     oracle = FakeSession([lancadas, [HOSPITAL]])
 
@@ -731,3 +731,36 @@ def test_cpf_nao_casa_por_raiz():
 
     assert resultado == {}
     assert oracle.executions[0][1]['raizes'] == ['-']
+
+
+def test_entrada_no_mv_sem_titulo_segue_o_ciclo_das_pendentes():
+    """Entrada lançada pelo setor no MV e ainda não importada pelo financeiro."""
+    sem_titulo = [{'cnpj': '33333333000133', 'nr_documento': '055', 'cd_ent_serv': 900,
+                   'cd_con_pag': None, 'origem': 'ENT_SERV'}]
+    postgres = FakeSession([[True], [NOTA_LANCADA], REGRAS])
+    oracle = FakeSession([sem_titulo, [HOSPITAL]])
+
+    resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='pendente')
+
+    item = resposta['itens'][0]
+    assert item['situacao'] == 'pendente'
+    assert item['entrada_mv'] is True
+    assert item['mv']['cd_ent_serv'] == 900
+
+
+def test_entrada_sem_titulo_nao_aparece_em_lancadas():
+    sem_titulo = [{'cnpj': '33333333000133', 'nr_documento': '055', 'cd_ent_serv': 900,
+                   'cd_con_pag': None, 'origem': 'ENT_SERV'}]
+    postgres = FakeSession([[True], [NOTA_LANCADA], REGRAS])
+    oracle = FakeSession([sem_titulo, [HOSPITAL]])
+
+    resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='lancada')
+
+    assert resposta['itens'] == []
+
+
+def test_entrada_sem_titulo_helper():
+    assert rota.entrada_sem_titulo({'cd_ent_serv': 1, 'cd_con_pag': None})
+    assert not rota.entrada_sem_titulo({'cd_ent_serv': 1, 'cd_con_pag': 2})
+    assert not rota.entrada_sem_titulo({'cd_ent_serv': None, 'cd_con_pag': 2})
+    assert not rota.entrada_sem_titulo(None)
