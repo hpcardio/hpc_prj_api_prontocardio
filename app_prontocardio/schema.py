@@ -1654,6 +1654,10 @@ class CardFollowUpGlosaPublic(BaseModel):
     valor_glosado: Decimal
     valor_glosa_pendente: Decimal
     valor_total_tratado: Decimal
+    # Recurso/acato da remessa na base dos totais do resumo. Sem valor
+    # quando não dá para separar a remessa (conciliação legada).
+    valor_total_recursado: Decimal | None = None
+    valor_total_acatado: Decimal | None = None
     possui_recurso: bool = False
     possui_pendencia_associacao_manual: bool = False
     processo: ProcessoFollowUpGlosaPublic

@@ -48,9 +48,9 @@ def test_card_filtrado_por_paciente_soma_so_os_itens_exibidos(monkeypatch):
 
     def por_escopo(session, escopos):
         chamadas.append(list(escopos))
-        return ZERO, ZERO
+        return {}
 
-    monkeypatch.setattr(rota, '_totais_tratativas_follow_up', por_escopo)
+    monkeypatch.setattr(rota, '_tratativas_por_escopo_follow_up', por_escopo)
     itens = [
         _item('2.00', recurso='2.00'),
         _item('0.98', recurso='0.98'),
@@ -70,6 +70,10 @@ def test_card_filtrado_por_paciente_soma_so_os_itens_exibidos(monkeypatch):
     assert (recursado, acatado) == (D('2.98'), D('0.65'))
     assert recursado + acatado == card['valor_total_tratado']
     assert chamadas == [[]]  # card com itens não usa o total da remessa
+    # O card leva os próprios totais, para a tela comparar com o detalhe.
+    assert (card['valor_total_recursado'], card['valor_total_acatado']) == (
+        D('2.98'), D('0.65'),
+    )
 
 
 def test_card_sem_itens_e_legado_usam_processo_remessa(monkeypatch):
@@ -77,9 +81,12 @@ def test_card_sem_itens_e_legado_usam_processo_remessa(monkeypatch):
 
     def por_escopo(session, escopos):
         recebidos.extend(escopos)
-        return D('5.00'), D('1.00')
+        return {
+            ('p1', 1): (D('4.00'), ZERO),
+            ('p2', 2): (D('1.00'), D('1.00')),
+        }
 
-    monkeypatch.setattr(rota, '_totais_tratativas_follow_up', por_escopo)
+    monkeypatch.setattr(rota, '_tratativas_por_escopo_follow_up', por_escopo)
     card = {
         'processo': {'numero_processo': 'P2'},
         'cd_remessa': 2,
@@ -91,3 +98,51 @@ def test_card_sem_itens_e_legado_usam_processo_remessa(monkeypatch):
         None, [card], legado,
     ) == (D('5.00'), D('1.00'))
     assert recebidos == [('P1', 1, D('4.00')), ('P2', 2, D('9.00'))]
+    assert (card['valor_total_recursado'], card['valor_total_acatado']) == (
+        D('1.00'), D('1.00'),
+    )
+
+
+def test_cards_sem_itens_no_mesmo_escopo_ficam_sem_total_proprio(
+    monkeypatch,
+):
+    # Dois cards do mesmo processo/remessa dividem um limite: não há como
+    # separar o valor de cada um.
+    monkeypatch.setattr(
+        rota,
+        '_tratativas_por_escopo_follow_up',
+        lambda *_args: {('p2', 2): (D('3.00'), ZERO)},
+    )
+    cards = [
+        {
+            'processo': {'numero_processo': 'P2'},
+            'cd_remessa': 2,
+            'valor_glosado': D('2'),
+            'pacientes': [],
+        }
+        for _ in range(2)
+    ]
+    assert rota._totais_tratativas_cards_follow_up(None, cards, []) == (
+        D('3.00'), ZERO,
+    )
+    assert all('valor_total_recursado' not in card for card in cards)
+
+
+def test_total_por_escopo_limita_a_glosa_de_cada_remessa():
+    linhas = [
+        ('P1', 1, 'true', D('5.00')),
+        ('P1', 1, 'not', D('2.00')),
+        ('P2', 2, 'not', D('0.50')),
+        ('OUTRO', 1, 'true', D('9.00')),
+    ]
+    sessao = SimpleNamespace(
+        execute=lambda _query: SimpleNamespace(all=lambda: linhas)
+    )
+    escopos = [('P1', 1, D('6.00')), ('P2', 2, D('1.00'))]
+    assert rota._tratativas_por_escopo_follow_up(sessao, escopos) == {
+        ('p1', 1): (D('5.00'), D('1.00')),
+        ('p2', 2): (ZERO, D('0.50')),
+    }
+    assert rota._totais_tratativas_follow_up(sessao, escopos) == (
+        D('5.00'), D('1.50'),
+    )

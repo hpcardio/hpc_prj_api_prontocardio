@@ -6869,9 +6869,13 @@ def _totais_tratativas_cards_follow_up(
     tratado. Antes o total usava todas as tratativas do processo/remessa,
     inclusive de outros pacientes, e superava o tratado do filtro. Card sem
     itens carregados segue o total por processo/remessa.
+
+    Cada card recebe o próprio recursado/acatado: a tela compara com o
+    detalhe da remessa para corrigir os totais exibidos.
     """
     recursado = acatado = Decimal('0.00')
     escopos = list(escopos_sem_itens)
+    cards_sem_itens: dict[tuple[str, int], list[dict]] = defaultdict(list)
     for card in cards:
         itens = [
             item
@@ -6879,26 +6883,42 @@ def _totais_tratativas_cards_follow_up(
             for item in paciente.get('itens') or []
         ]
         if not itens:
+            numero_processo = str(
+                (card.get('processo') or {}).get('numero_processo') or ''
+            )
             escopos.append((
-                str(
-                    (card.get('processo') or {}).get('numero_processo')
-                    or ''
-                ),
+                numero_processo,
                 int(card['cd_remessa']),
                 _money(card['valor_glosado']),
             ))
+            cards_sem_itens[(
+                numero_processo.strip().casefold(),
+                int(card['cd_remessa']),
+            )].append(card)
             continue
+        recurso_card = acato_card = Decimal('0.00')
         for item in itens:
             recurso, acato = _tratado_por_tipo_item(item)
-            recursado += recurso
-            acatado += acato
-    recursado_escopos, acatado_escopos = _totais_tratativas_follow_up(
-        session,
-        escopos,
-    )
+            recurso_card += recurso
+            acato_card += acato
+        card['valor_total_recursado'] = _money(recurso_card)
+        card['valor_total_acatado'] = _money(acato_card)
+        recursado += recurso_card
+        acatado += acato_card
+    por_escopo = _tratativas_por_escopo_follow_up(session, escopos)
+    for chave, cards_chave in cards_sem_itens.items():
+        # Dois cards no mesmo processo/remessa dividem um único limite.
+        if len(cards_chave) == 1 and chave in por_escopo:
+            recurso, acato = por_escopo[chave]
+            cards_chave[0]['valor_total_recursado'] = recurso
+            cards_chave[0]['valor_total_acatado'] = acato
     return (
-        _money(recursado + recursado_escopos),
-        _money(acatado + acatado_escopos),
+        _money(recursado + sum(
+            (valor[0] for valor in por_escopo.values()), Decimal('0.00')
+        )),
+        _money(acatado + sum(
+            (valor[1] for valor in por_escopo.values()), Decimal('0.00')
+        )),
     )
 
 
@@ -6906,6 +6926,18 @@ def _totais_tratativas_follow_up(
     session: Session,
     escopos: list[tuple[str, int, Decimal]],
 ) -> tuple[Decimal, Decimal]:
+    por_escopo = _tratativas_por_escopo_follow_up(session, escopos)
+    return (
+        _money(sum((valor[0] for valor in por_escopo.values()), Decimal(0))),
+        _money(sum((valor[1] for valor in por_escopo.values()), Decimal(0))),
+    )
+
+
+def _tratativas_por_escopo_follow_up(
+    session: Session,
+    escopos: list[tuple[str, int, Decimal]],
+) -> dict[tuple[str, int], tuple[Decimal, Decimal]]:
+    """Recursado/acatado de cada processo/remessa, limitados à glosa."""
     limites_por_chave: dict[tuple[str, int], Decimal] = defaultdict(
         lambda: Decimal('0.00')
     )
@@ -6918,7 +6950,7 @@ def _totais_tratativas_follow_up(
             continue
         limites_por_chave[chave] += _money(valor_glosado)
     if not limites_por_chave:
-        return Decimal('0.00'), Decimal('0.00')
+        return {}
 
     valores_por_chave: dict[tuple[str, int], dict[str, Decimal]] = (
         defaultdict(
@@ -6956,16 +6988,14 @@ def _totais_tratativas_follow_up(
         tipo = 'acato' if sn_glosado == 'not' else 'recurso'
         valores_por_chave[chave][tipo] += _money(valor_recursado)
 
-    total_recursado = Decimal('0.00')
-    total_acatado = Decimal('0.00')
+    resultado = {}
     for chave, limite in limites_por_chave.items():
         valores = valores_por_chave[chave]
         valor_recursado = min(valores['recurso'], limite)
         saldo = max(limite - valor_recursado, Decimal('0.00'))
         valor_acatado = min(valores['acato'], saldo)
-        total_recursado += valor_recursado
-        total_acatado += valor_acatado
-    return _money(total_recursado), _money(total_acatado)
+        resultado[chave] = (_money(valor_recursado), _money(valor_acatado))
+    return resultado
 
 
 def _marcar_cards_com_recurso_ativo(
