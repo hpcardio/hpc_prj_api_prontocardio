@@ -493,6 +493,62 @@ def test_exportacao_ampla_filtra_fornecedores_em_python_com_sem_cadastro():
     }
 
 
+def test_vencimento_anterior_a_alteracao_no_mv_aparece_sem_acordo():
+    # Prorrogada no dia do vencimento (não é acordo) e de novo já vencida:
+    # o vencimento de antes da primeira alteração vem do histórico.
+    alterada = {
+        **_linha_titulo(5, 60), 'data_vencimento': datetime(2026, 12, 15),
+        'vencimento_anterior': datetime(2026, 11, 17),
+        'data_alteracao_vencimento': datetime(2026, 11, 17, 11, 34),
+    }
+    voltou = {
+        **_linha_titulo(5, 61), 'vencimento_anterior': datetime(2026, 6, 9),
+        'data_alteracao_vencimento': datetime(2026, 6, 1),
+    }
+    oracle = FakeSession([[alterada, voltou, _linha_titulo(5, 62)]])
+
+    titulos = contas_pagar._consultar_titulos_oracle(oracle, [5])
+
+    assert titulos[0]['data_vencimento_original'] is None
+    assert titulos[0]['data_vencimento_anterior'] == date(2026, 11, 17)
+    assert titulos[0]['data_alteracao_vencimento'] == date(2026, 11, 17)
+    # Voltou à data de antes ou nunca foi alterada: nada a mostrar.
+    for titulo in titulos[1:]:
+        assert titulo['data_vencimento_anterior'] is None
+        assert titulo['data_alteracao_vencimento'] is None
+
+
+def test_vencimento_anterior_na_exportacao_completa():
+    oracle = FakeSession([
+        [_linha_titulo(5, 70), _linha_titulo(5, 71)],
+        [],
+        [
+            {'cd_itcon_pag': 70, 'vencimento_original': None,
+             'data_acordo': None, 'parcela_nova': None,
+             'vencimento_anterior': datetime(2026, 5, 30),
+             'data_alteracao_vencimento': datetime(2026, 5, 29)},
+        ],
+    ])
+
+    titulos = contas_pagar._consultar_titulos_oracle(
+        oracle, list(range(1, 1002))
+    )
+
+    assert titulos[0]['data_vencimento_anterior'] == date(2026, 5, 30)
+    assert titulos[0]['data_alteracao_vencimento'] == date(2026, 5, 29)
+    assert titulos[0]['data_vencimento_original'] is None
+    assert titulos[1]['data_vencimento_anterior'] is None
+    acordos = contas_pagar.ORACLE_ACORDOS_TODOS_QUERY.text
+    assert 'FULL OUTER JOIN historico_vencimento ht' in acordos
+    todos = contas_pagar.ORACLE_TITULOS_TODOS_QUERY.text
+    assert 'historico_vencimento' not in todos
+    filtrada = contas_pagar.ORACLE_TITULOS_QUERY.text
+    assert 'LEFT JOIN historico_vencimento ht' in filtrada
+    assert 'p.vencimento_anterior,\n       p.data_alteracao_vencimento' in (
+        filtrada
+    )
+
+
 def test_exportacao_completa_divide_a_consulta_de_titulos_em_tres():
     filtrada = contas_pagar.ORACLE_TITULOS_QUERY.text
     todos = contas_pagar.ORACLE_TITULOS_TODOS_QUERY.text
