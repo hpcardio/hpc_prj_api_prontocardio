@@ -791,8 +791,9 @@ def test_consulta_fornecedores_so_lista_quitados_quando_pedido():
     sql = oracle.executions[0][0]
     assert 'HAVING SUM(saldo) > 0 OR :incluir_pagos = 1' in sql
     assert ":incluir_pagos = 1 AND p.tipo_quitacao = 'quitado'" in sql
-    # Paid titles never add to the supplier amounts.
-    assert sql.count("WHEN p.tipo_quitacao = 'quitado' THEN 0") == 3
+    # Paid titles never add to the supplier amounts (valor, honrado, saldo)
+    # nor go through the financeiro v2 rules (three indicators).
+    assert sql.count("WHEN p.tipo_quitacao = 'quitado' THEN 0") == 6
     assert [p['incluir_pagos'] for _, p in oracle.executions] == [0, 1]
 
 

@@ -304,7 +304,7 @@ parcelas AS (
            MAX(v.tipo_de_quitacao) AS tipo_quitacao,
            MAX(v.classificacao) AS classificacao,
            MAX(v.descricao_do_processo_prov) AS processo_provisao,
-           MAX(v.observacao) AS observacao,
+           MAX(v.codigo_do_contas_a_pagar) AS codigo_contas_pagar,
            MAX(a.vencimento_original) AS vencimento_original
       FROM dbamv.HPC_V_CONTAS_A_PAGAR v
       LEFT JOIN acordos a ON a.cd_itcon_pag = v.codigo_parcela_pk
@@ -318,8 +318,17 @@ saldos AS (
            p.data_vencimento,
            p.vencimento_original,
            -- Financeiro v2 (services/financeiro_v2.py): acordo pela
-           -- classificação ou pela observação do MV.
-           {financeiro_v2.colunas_sql('p.classificacao', 'p.observacao')},
+           -- classificação ou pela observação do MV. A observação da view é
+           -- CON_PAG.DS_OBSERVACAO: lida pela chave, só nas parcelas que
+           -- sobram, em vez de agregada em todas as linhas da view. Quitadas
+           -- (saldo zero) não passam pelas regras.
+           {
+    financeiro_v2.colunas_sql(
+        'p.classificacao',
+        'obs.ds_observacao',
+        ignorar="p.tipo_quitacao = 'quitado'",
+    )
+},
            -- Paid titles only make the supplier listable: every amount
            -- below counts open titles alone.
            CASE WHEN p.tipo_quitacao = 'quitado' THEN 0
@@ -332,6 +341,7 @@ saldos AS (
            END AS saldo
       FROM parcelas p
       LEFT JOIN pagamentos pg ON pg.codigo_parcela_pk = p.codigo_parcela_pk
+      LEFT JOIN dbamv.CON_PAG obs ON obs.cd_con_pag = p.codigo_contas_pagar
      WHERE (
            p.tipo_quitacao IN ('previsto', 'comprometido', 'parcialmente pago')
            OR (:incluir_pagos = 1 AND p.tipo_quitacao = 'quitado')
