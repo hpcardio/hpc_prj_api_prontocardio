@@ -473,6 +473,8 @@ parcelas AS (
            MAX(a.vencimento_original) AS vencimento_original,
            MAX(a.data_acordo) AS data_acordo,
            MAX(a.parcela_nova) AS acordo_parcela_nova,
+           MAX(ht.vencimento_original) AS vencimento_anterior,
+           MAX(ht.data_acordo) AS data_alteracao_vencimento,
            MAX(cp.cd_multi_empresa) AS cd_multi_empresa,
            MAX(me.ds_multi_empresa) AS empresa,
            -- Processo e conta contábil do título, como na M_CONPAG_RES.
@@ -482,6 +484,8 @@ parcelas AS (
            MAX(plc.ds_conta) AS conta_contabil
      FROM dbamv.HPC_V_CONTAS_A_PAGAR v
      LEFT JOIN acordos a ON a.cd_itcon_pag = v.codigo_parcela_pk
+     LEFT JOIN historico_vencimento ht
+       ON ht.cd_itcon_pag = v.codigo_parcela_pk
      LEFT JOIN dbamv.CON_PAG cp ON cp.cd_con_pag = v.codigo_do_contas_a_pagar
      LEFT JOIN dbamv.MULTI_EMPRESAS me ON me.cd_multi_empresa = cp.cd_multi_empresa
      LEFT JOIN dbamv.PROCESSO pr ON pr.cd_processo = cp.cd_processo
@@ -521,7 +525,9 @@ SELECT p.codigo_fornecedor,
        p.conta_contabil,
        p.vencimento_original,
        p.data_acordo,
-       p.acordo_parcela_nova
+       p.acordo_parcela_nova,
+       p.vencimento_anterior,
+       p.data_alteracao_vencimento
   FROM parcelas p
   LEFT JOIN pagamentos pg ON pg.codigo_parcela_pk = p.codigo_parcela_pk
  WHERE (
@@ -562,12 +568,17 @@ def _titulos_sem_filtro_fornecedor(sql: str) -> str:
     for trecho in (
         '           MAX(a.vencimento_original) AS vencimento_original,\n'
         '           MAX(a.data_acordo) AS data_acordo,\n'
-        '           MAX(a.parcela_nova) AS acordo_parcela_nova,\n',
-        '     LEFT JOIN acordos a ON a.cd_itcon_pag = v.codigo_parcela_pk\n',
+        '           MAX(a.parcela_nova) AS acordo_parcela_nova,\n'
+        '           MAX(ht.vencimento_original) AS vencimento_anterior,\n'
+        '           MAX(ht.data_acordo) AS data_alteracao_vencimento,\n',
+        '     LEFT JOIN acordos a ON a.cd_itcon_pag = v.codigo_parcela_pk\n'
+        '     LEFT JOIN historico_vencimento ht\n'
+        '       ON ht.cd_itcon_pag = v.codigo_parcela_pk\n',
         '       NVL(pg.valor_pago, 0) AS valor_honrado_oracle,\n'
         '       pg.pagamentos_mv,\n',
         ',\n       p.vencimento_original,\n       p.data_acordo,\n'
-        '       p.acordo_parcela_nova',
+        '       p.acordo_parcela_nova,\n       p.vencimento_anterior,\n'
+        '       p.data_alteracao_vencimento',
         '  LEFT JOIN pagamentos pg'
         ' ON pg.codigo_parcela_pk = p.codigo_parcela_pk\n',
         ' ORDER BY p.codigo_fornecedor, p.data_vencimento,'
@@ -597,8 +608,12 @@ ORACLE_PAGAMENTOS_TODOS_QUERY = text(
 )
 ORACLE_ACORDOS_TODOS_QUERY = text(f"""
 WITH {ACORDOS_CTE}
-SELECT cd_itcon_pag, vencimento_original, data_acordo, parcela_nova
-  FROM acordos
+SELECT NVL(a.cd_itcon_pag, ht.cd_itcon_pag) AS cd_itcon_pag,
+       a.vencimento_original, a.data_acordo, a.parcela_nova,
+       ht.vencimento_original AS vencimento_anterior,
+       ht.data_acordo AS data_alteracao_vencimento
+  FROM acordos a
+  FULL OUTER JOIN historico_vencimento ht ON ht.cd_itcon_pag = a.cd_itcon_pag
 """)
 
 
@@ -754,6 +769,10 @@ def _ler_titulos_todos(session: Session, filtros: dict) -> list[dict]:
             'vencimento_original': acordo.get('vencimento_original'),
             'data_acordo': acordo.get('data_acordo'),
             'acordo_parcela_nova': acordo.get('parcela_nova'),
+            'vencimento_anterior': acordo.get('vencimento_anterior'),
+            'data_alteracao_vencimento': acordo.get(
+                'data_alteracao_vencimento'
+            ),
         })
     return linhas
 
@@ -869,8 +888,28 @@ def _consultar_titulos_oracle(
             ),
             'data_acordo': _normalizar_data(row.get('data_acordo')),
             'acordo_parcela_nova': bool(row.get('acordo_parcela_nova')),
+            **_vencimento_anterior(row),
         })
     return resultado
+
+
+def _vencimento_anterior(row) -> dict:
+    """Vencimento antes da primeira alteração no MV (qualquer prorrogação).
+
+    Só informativo: o acordo legado continua em data_vencimento_original.
+    Vazio quando o vencimento voltou à data de antes.
+    """
+    anterior = _normalizar_data(row.get('vencimento_anterior'))
+    if anterior == _normalizar_data(row.get('data_vencimento')):
+        anterior = None
+    return {
+        'data_vencimento_anterior': anterior,
+        'data_alteracao_vencimento': _normalizar_data(
+            row.get('data_alteracao_vencimento')
+        )
+        if anterior
+        else None,
+    }
 
 
 def _em_acordo_a_vencer(titulo: dict, hoje: date) -> bool:
@@ -1699,6 +1738,15 @@ def listar_contas_pagar(
                 'data_acordo': titulo['data_acordo'].isoformat()
                 if titulo.get('data_acordo')
                 else None,
+                **{
+                    campo: titulo[campo].isoformat()
+                    if titulo.get(campo)
+                    else None
+                    for campo in (
+                        'data_vencimento_anterior',
+                        'data_alteracao_vencimento',
+                    )
+                },
                 'valor_desconto': _serializar_decimal(titulo['valor_desconto'])
                 if titulo.get('valor_desconto') is not None
                 else None,
