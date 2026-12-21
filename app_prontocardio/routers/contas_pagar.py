@@ -1633,18 +1633,25 @@ def _restringir_a_selecao(filtrados, detalhes, parcelas):
 
 
 def _anotar_recorrencia(item, titulos_fornecedor, marcas, selecao) -> None:
-    """Marca os títulos da página e resume o fornecedor (selo e subtotais)."""
-    if marcas is None or not titulos_fornecedor:
+    """Marca os títulos da página e resume o fornecedor (selo e subtotais).
+
+    Com filtro, o selo vem da seleção (também na lista sem títulos); na
+    visão Todas, dos títulos do fornecedor, quando lidos.
+    """
+    if marcas is None:
         return
-    if selecao is None or 'recorrencia' not in titulos_fornecedor[0]:
+    if titulos_fornecedor and (
+        selecao is None or 'recorrencia' not in titulos_fornecedor[0]
+    ):
         _marcar_recorrencia(titulos_fornecedor, marcas)
-    selo = (
-        selecao['selos'].get(item['codigo_fornecedor'])
-        if selecao is not None and selecao['selos']
-        else recorrencia_svc.selo([
+    if selecao is not None and selecao['selos']:
+        selo = selecao['selos'].get(item['codigo_fornecedor'])
+    elif titulos_fornecedor:
+        selo = recorrencia_svc.selo([
             t['recorrencia'] for t in titulos_fornecedor
         ])
-    )
+    else:
+        return
     item['recorrencia'] = _resumo_recorrencia(titulos_fornecedor, selo)
 
 

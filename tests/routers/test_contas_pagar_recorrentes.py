@@ -321,6 +321,13 @@ def test_recorrentes_recalcula_os_totais_so_com_a_mensalidade(operacao):
     assert 'snapshot' not in operacao
 
 
+def test_lista_sem_titulos_traz_o_selo_so_com_filtro(operacao):
+    com_filtro = _por_codigo(_listar(recorrencia='recorrentes', incluir_titulos=False))
+    assert com_filtro[10]['recorrencia']['selo'] == 'Misto'
+    assert com_filtro[10]['titulos'] == []
+    assert 'recorrencia' not in _por_codigo(_listar(incluir_titulos=False))[10]
+
+
 def test_mistos_fora_sem_vinculo_e_cenario_47(operacao):
     assert set(_por_codigo(_listar(recorrencia='mistos'))) == {10}
     fora = _por_codigo(_listar(recorrencia='fora'))
