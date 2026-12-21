@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     # Baixa por débito em conta no MV (O_PAG). Nasce desligada: a simulação
     # funciona; a gravação só depois de conferida em produção.
     CP_BAIXA_MV_HABILITADA: bool = False
+    # Atalho Recorrentes na Operação (classificação versionada do financeiro).
+    # Nasce desligado: liga depois da carga conferida e do aceite.
+    CP_RECORRENTES_HABILITADO: bool = False
     CORS_ALLOWED_ORIGINS: str = ''
     SMTP_HOST: str | None = None
     SMTP_PORT: int = 587

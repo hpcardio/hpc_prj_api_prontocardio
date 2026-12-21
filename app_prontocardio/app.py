@@ -30,6 +30,7 @@ from app_prontocardio.routers import (
     contas_pagar_financeiro,
     contas_pagar_nfse,
     contas_pagar_nfse_manual,
+    contas_pagar_recorrentes,
     contas_receber,
     contas_receber_vinculos,
     cuidados_paciente,
@@ -186,6 +187,7 @@ app.include_router(contas_pagar_nfse_manual.router)
 app.include_router(contas_pagar_extratos.router)
 app.include_router(contas_pagar_fluxo_caixa.router)
 app.include_router(contas_pagar_baixas.router)
+app.include_router(contas_pagar_recorrentes.router)
 app.include_router(contas_receber.router)
 app.include_router(contas_receber_vinculos.router)
 app.include_router(reconciliacao_rede.router)

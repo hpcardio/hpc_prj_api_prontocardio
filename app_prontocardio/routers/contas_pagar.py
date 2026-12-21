@@ -26,11 +26,13 @@ from app_prontocardio.payables_priority import (
 )
 from app_prontocardio.security import valida_token_usuario_atual
 from app_prontocardio.services import financeiro_v2
+from app_prontocardio.services import recorrencia as recorrencia_svc
 from app_prontocardio.services.cache_mv import (
     cache_contas_pagar,
     chave_da_consulta,
 )
 from app_prontocardio.services.payables_mv import read_payables_rows
+from app_prontocardio.settings import Settings
 
 router = APIRouter(
     prefix='/app_glosas/financeiro/contas-a-pagar', tags=['contas-a-pagar']
@@ -1436,8 +1438,218 @@ def _filtrar_fornecedores(
     return filtrados
 
 
+CAMPOS_CALCULADOS = (
+    'valor_total',
+    'valor_total_vencido',
+    'valor_vencido_em_atraso',
+    'valor_em_acordo',
+    'titulos_em_acordo',
+    'valor_total_honrado',
+    'valor_corrente',
+    'novos_vencidos_7d',
+    'vencidos_dia_anterior',
+    'total_dias_vencidos',
+    'dias_atraso',
+    'vencimento_mais_antigo',
+    'titulos_vencidos',
+    'titulos_correntes',
+    'saldo_a_pagar',
+    'valor_a_pagar_ate_hoje',
+    *financeiro_v2.CAMPOS_FORNECEDOR,
+    *financeiro_v2.CONTAGENS_FORNECEDOR,
+)
+RECORRENCIAS = (
+    'todas',
+    'recorrentes',
+    'cenario_47',
+    'fora',
+    'mistos',
+    'sem_vinculo',
+)
+
+SQL_EMPRESAS = text("""
+SELECT cd_multi_empresa AS codigo, ds_multi_empresa AS nome
+  FROM dbamv.multi_empresas
+ ORDER BY cd_multi_empresa
+""")
+
+
+def recorrencia_habilitada() -> bool:
+    """Atalho Recorrentes da Operação (CP_RECORRENTES_HABILITADO)."""
+    return bool(Settings().CP_RECORRENTES_HABILITADO)
+
+
+def _opcoes_empresa(oracle) -> list[dict]:
+    try:
+        linhas = cache_contas_pagar.linhas(
+            ('empresas',), lambda: read_payables_rows(oracle, SQL_EMPRESAS, {})
+        )
+    except SQLAlchemyError:
+        return []
+    return [
+        {'codigo': int(linha['codigo']), 'nome': linha['nome']}
+        for linha in linhas
+    ]
+
+
+def _titulos_da_base(oracle, codigos, filtros: dict) -> list[dict]:
+    """Todos os títulos da seleção (uma leitura, guardada por 2 minutos).
+
+    Base dos filtros por título (empresa e recorrência): os totais dos
+    fornecedores são recalculados só com os títulos que passam no filtro.
+    """
+    return cache_contas_pagar.linhas(
+        chave_da_consulta('titulos-base', filtros),
+        lambda: _consultar_titulos_oracle(oracle, codigos, **filtros),
+    )
+
+
+def _marcar_recorrencia(titulos, marcas) -> None:
+    for titulo in titulos:
+        titulo['recorrencia'] = recorrencia_svc.marca_do_titulo(
+            marcas,
+            titulo.get('cd_multi_empresa'),
+            titulo.get('codigo_contas_pagar'),
+            titulo['codigo_fornecedor'],
+        )
+
+
+def _resumo_recorrencia(titulos, selo) -> dict:
+    """Subtotais do fornecedor: a mensalidade recorrente separada do acordo
+    (que sai do subtotal de operação) e dos demais itens."""
+    operacao = acordo = demais = Decimal('0')
+    contagem = {'recorrentes': 0, 'fora': 0, 'sem_vinculo': 0}
+    grupos = set()
+    for titulo in titulos:
+        marca = titulo['recorrencia']
+        saldo = titulo['saldo_a_pagar']
+        if marca['grupo'] and marca['vinculo']:
+            grupos.add(marca['nome_grupo'] or marca['grupo'])
+        if not marca['vinculo']:
+            contagem['sem_vinculo'] += 1
+            demais += saldo
+        elif marca['recorrente']:
+            contagem['recorrentes'] += 1
+            if titulo.get('grupo_financeiro_v2') == 'acordos':
+                acordo += saldo
+            else:
+                operacao += saldo
+        else:
+            contagem['fora'] += 1
+            demais += saldo
+    return {
+        'selo': selo,
+        'grupos': sorted(grupos),
+        'titulos': contagem,
+        'saldo_recorrente_operacao': operacao,
+        'saldo_recorrente_acordo': acordo,
+        'saldo_demais': demais,
+    }
+
+
+def _selecionar_por_titulo(  # noqa: PLR0913, PLR0917
+    oracle,
+    fornecedores,
+    pagamentos_por_titulo,
+    marcas,
+    recorrencia,
+    empresa,
+    filtros_titulos,
+):
+    """Empresa e recorrência valem por título: os totais dos fornecedores
+    são recalculados só com os títulos que passam, antes de indicadores,
+    paginação e exportação. O selo sai da base antes do filtro."""
+    base = [
+        titulo
+        for titulo in _titulos_da_base(
+            oracle,
+            [item['codigo_fornecedor'] for item in fornecedores],
+            filtros_titulos,
+        )
+        if empresa is None or titulo.get('cd_multi_empresa') == empresa
+    ]
+    selos = {}
+    if marcas is not None:
+        _marcar_recorrencia(base, marcas)
+        selos = recorrencia_svc.selos_por_fornecedor(
+            base, 'cenario_47' if recorrencia == 'cenario_47' else 'recorrente'
+        )
+    regra = recorrencia_svc.FILTROS.get(recorrencia)
+    selecionados = [
+        titulo
+        for titulo in base
+        if (regra is None or regra(titulo['recorrencia']))
+        and (
+            recorrencia != 'mistos'
+            or selos.get(titulo['codigo_fornecedor']) == 'Misto'
+        )
+    ]
+    agregados = {
+        item['codigo_fornecedor']: item
+        for item in _agrupar_fornecedores(selecionados, pagamentos_por_titulo)
+    }
+    restantes = [
+        item for item in fornecedores if item['codigo_fornecedor'] in agregados
+    ]
+    for fornecedor in restantes:
+        fornecedor.update({
+            campo: agregados[fornecedor['codigo_fornecedor']][campo]
+            for campo in CAMPOS_CALCULADOS
+        })
+    return restantes, {
+        'titulos': {
+            codigo: item['titulos'] for codigo, item in agregados.items()
+        },
+        'parcelas': {titulo['codigo_parcela'] for titulo in selecionados},
+        'selos': selos,
+    }
+
+
+def _marcas_da_requisicao(session, recorrencia):
+    """(recurso ligado, marcas da versão ativa ou None)."""
+    habilitada = recorrencia_habilitada()
+    if recorrencia != 'todas' and not habilitada:
+        raise HTTPException(
+            HTTPStatus.CONFLICT,
+            'O filtro de recorrentes está desligado (CP_RECORRENTES_HABILITADO).',
+        )
+    marcas = recorrencia_svc.marcas.obter(session) if habilitada else None
+    if recorrencia != 'todas' and marcas.versao is None:
+        raise HTTPException(
+            HTTPStatus.CONFLICT, 'Nenhuma versão de recorrentes está ativa.'
+        )
+    return habilitada, marcas
+
+
+def _restringir_a_selecao(filtrados, detalhes, parcelas):
+    """A faixa de atraso relê os títulos: vale só o que está na seleção."""
+    detalhes = {
+        codigo: [t for t in titulos if t['codigo_parcela'] in parcelas]
+        for codigo, titulos in detalhes.items()
+    }
+    return [
+        item for item in filtrados if detalhes.get(item['codigo_fornecedor'])
+    ], detalhes
+
+
+def _anotar_recorrencia(item, titulos_fornecedor, marcas, selecao) -> None:
+    """Marca os títulos da página e resume o fornecedor (selo e subtotais)."""
+    if marcas is None or not titulos_fornecedor:
+        return
+    if selecao is None or 'recorrencia' not in titulos_fornecedor[0]:
+        _marcar_recorrencia(titulos_fornecedor, marcas)
+    selo = (
+        selecao['selos'].get(item['codigo_fornecedor'])
+        if selecao is not None and selecao['selos']
+        else recorrencia_svc.selo([
+            t['recorrencia'] for t in titulos_fornecedor
+        ])
+    )
+    item['recorrencia'] = _resumo_recorrencia(titulos_fornecedor, selo)
+
+
 @router.get('')
-def listar_contas_pagar(
+def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
     _: UsuarioAtual,
     session: SessionPostgres,
     oracle: SessionOracle,
@@ -1476,8 +1688,12 @@ def listar_contas_pagar(
     | None = None,
     vencidos_dia_anterior: bool = False,
     excluir_provisoes_oc: bool = False,
+    empresa: Annotated[int | None, Query(ge=1)] = None,
+    recorrencia: Literal[RECORRENCIAS] = 'todas',
 ):
     classificacao = _normalizar_classificacoes(classificacao)
+    habilitada, marcas = _marcas_da_requisicao(session, recorrencia)
+    filtro_por_titulo = recorrencia != 'todas' or empresa is not None
     if data_inicio and data_fim and data_inicio > data_fim:
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
@@ -1538,41 +1754,44 @@ def listar_contas_pagar(
                 titulos_manuais, pagamentos_por_titulo
             )
         }
-        campos_calculados = {
-            'valor_total',
-            'valor_total_vencido',
-            'valor_vencido_em_atraso',
-            'valor_em_acordo',
-            'titulos_em_acordo',
-            'valor_total_honrado',
-            'valor_corrente',
-            'novos_vencidos_7d',
-            'vencidos_dia_anterior',
-            'total_dias_vencidos',
-            'dias_atraso',
-            'vencimento_mais_antigo',
-            'titulos_vencidos',
-            'titulos_correntes',
-            'saldo_a_pagar',
-            'valor_a_pagar_ate_hoje',
-            *financeiro_v2.CAMPOS_FORNECEDOR,
-            *financeiro_v2.CONTAGENS_FORNECEDOR,
-        }
         for fornecedor in fornecedores:
             calculado = fornecedores_manuais.get(
                 fornecedor['codigo_fornecedor']
             )
             if calculado:
                 fornecedor.update({
-                    campo: calculado[campo] for campo in campos_calculados
+                    campo: calculado[campo] for campo in CAMPOS_CALCULADOS
                 })
+    selecao = None
+    if filtro_por_titulo:
+        fornecedores, selecao = _selecionar_por_titulo(
+            oracle,
+            fornecedores,
+            pagamentos_por_titulo,
+            marcas,
+            recorrencia,
+            empresa,
+            {
+                'data_inicio': data_inicio,
+                'data_fim': data_fim,
+                'classificacao': classificacao,
+                'incluir_pagos': incluir_pagos,
+                'excluir_provisoes_oc': excluir_provisoes_oc,
+            },
+        )
     tratamentos = _tratamentos(session)
 
     _enriquecer_fornecedores(fornecedores, tratamentos)
 
     vencidos = [item for item in fornecedores if item['saldo_a_pagar'] > 0]
     # The daily snapshot only records the whole base.
-    if not exportar and not data_inicio and not data_fim and not classificacao:
+    if (
+        not exportar
+        and not data_inicio
+        and not data_fim
+        and not classificacao
+        and not filtro_por_titulo
+    ):
         _registrar_snapshot(session, fornecedores)
     resumo = {
         'valor_a_pagar_ate_hoje': sum(
@@ -1656,6 +1875,10 @@ def listar_contas_pagar(
         classificacao,
         excluir_provisoes_oc,
     )
+    if selecao is not None and detalhes_filtrados is not None:
+        filtrados, detalhes_filtrados = _restringir_a_selecao(
+            filtrados, detalhes_filtrados, selecao['parcelas']
+        )
     if ordenar == 'maior_valor_vencido':
         filtrados.sort(
             key=lambda item: (
@@ -1672,6 +1895,8 @@ def listar_contas_pagar(
         detalhes_pagina = {}
     elif detalhes_filtrados is not None:
         detalhes_pagina = detalhes_filtrados
+    elif selecao is not None:
+        detalhes_pagina = selecao['titulos']
     else:
         titulos_pagina = _consultar_titulos_oracle(
             oracle,
@@ -1691,8 +1916,10 @@ def listar_contas_pagar(
             )
         }
     for item in pagina:
+        titulos_fornecedor = detalhes_pagina.get(item['codigo_fornecedor'], [])
+        _anotar_recorrencia(item, titulos_fornecedor, marcas, selecao)
         item['titulos'] = _titulos_do_componente(
-            detalhes_pagina.get(item['codigo_fornecedor'], []),
+            titulos_fornecedor,
             componente,
             vencidos_dia_anterior,
         )
@@ -1773,8 +2000,28 @@ def listar_contas_pagar(
                 'saldo_a_pagar': _serializar_decimal(titulo['saldo_a_pagar']),
                 'pagamentos': pagamentos,
             })
+        resumo_recorrencia = item.get('recorrencia')
         return {
             **item,
+            **(
+                {
+                    'recorrencia': {
+                        **resumo_recorrencia,
+                        **{
+                            campo: _serializar_decimal(
+                                resumo_recorrencia[campo]
+                            )
+                            for campo in (
+                                'saldo_recorrente_operacao',
+                                'saldo_recorrente_acordo',
+                                'saldo_demais',
+                            )
+                        },
+                    }
+                }
+                if resumo_recorrencia
+                else {}
+            ),
             'valor_total': _serializar_decimal(item['valor_total']),
             'valor_total_vencido': _serializar_decimal(
                 item['valor_total_vencido']
@@ -1812,6 +2059,7 @@ def listar_contas_pagar(
             {
                 'opcoes_fornecedores': opcoes,
                 'opcoes_classificacao': _opcoes_classificacao(oracle),
+                'opcoes_empresa': _opcoes_empresa(oracle),
             }
             if incluir_opcoes
             else {}
@@ -1829,6 +2077,12 @@ def listar_contas_pagar(
         # Vencidos sem acordos / Acordos: mesma base do resumo acima.
         'financeiro_v2': financeiro_v2.resumo(vencidos, _hoje_hospital()),
         'gerado_em': _hoje_hospital().isoformat(),
+        'recorrencia': {
+            'habilitada': habilitada,
+            'versao': marcas.versao if marcas is not None else None,
+            'filtro': recorrencia,
+            'empresa': empresa,
+        },
     }
 
 

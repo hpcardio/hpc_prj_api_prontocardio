@@ -1131,6 +1131,7 @@ def test_listagem_repassa_exclusao_de_provisoes_oc_a_todas_consultas(
         lambda s: {99: [{'codigo_fornecedor': 1}]},
     )
     monkeypatch.setattr(contas_pagar, '_opcoes_classificacao', lambda s: [])
+    monkeypatch.setattr(contas_pagar, '_opcoes_empresa', lambda s: [])
     monkeypatch.setattr(contas_pagar, '_tratamentos', lambda s: {})
     monkeypatch.setattr(contas_pagar, '_registrar_snapshot', Mock())
     monkeypatch.setattr(contas_pagar, '_historico', lambda s: [])
