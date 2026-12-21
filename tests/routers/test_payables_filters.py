@@ -50,6 +50,7 @@ def data(monkeypatch):
         ],
     )
     monkeypatch.setattr(cp, '_pagamentos_manuais', lambda s: {})
+    monkeypatch.setattr(cp, '_opcoes_empresa', lambda s: [])
     monkeypatch.setattr(
         cp,
         '_opcoes_classificacao',
