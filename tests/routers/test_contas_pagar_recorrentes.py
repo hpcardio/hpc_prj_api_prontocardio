@@ -5,6 +5,7 @@ Dados fictícios. A carga roda num SQLite com o schema api_prontocardio
 anexado; a listagem usa linhas do MV montadas pelo próprio mapeamento.
 """
 
+import re
 from copy import deepcopy
 from datetime import date, datetime
 from decimal import Decimal
@@ -100,12 +101,13 @@ def banco(monkeypatch):
     def _anexar(conexao, _):
         conexao.execute("ATTACH DATABASE ':memory:' AS api_prontocardio")
 
-    # O índice parcial muda só de sintaxe no SQLite (nome com schema).
+    # Os índices mudam só de sintaxe no SQLite (schema no nome do índice).
     ddl = tuple(
-        "CREATE UNIQUE INDEX IF NOT EXISTS api_prontocardio.ux_cp_recorrencia_uma_ativa"
-        " ON contas_pagar_recorrencia_versoes (ativa) WHERE ativa"
-        if 'ux_cp_recorrencia_uma_ativa' in comando
-        else comando
+        re.sub(
+            r'INDEX IF NOT EXISTS (\w+)\s+ON api_prontocardio\.',
+            r'INDEX IF NOT EXISTS api_prontocardio.\1 ON ',
+            comando,
+        ).replace('bigserial PRIMARY KEY', 'integer PRIMARY KEY')
         for comando in regras.DDL
     )
     monkeypatch.setattr(regras, 'DDL', ddl)
@@ -425,3 +427,156 @@ def test_lancamentos_lidos_por_trimestre():
         (date(2026, 12, 19), date(2026, 12, 22)),
     ]
     assert list(rota._trimestres(date(2026, 12, 22), date(2026, 12, 22))) == []
+
+
+# ---------------------------------------------------------------- revisão
+
+
+REVISOR = SimpleNamespace(id=9, nome='Revisora Fictícia')
+
+
+def _ativa(banco):
+    grupos, titulos, controle = _pacote()
+    regras.carregar(banco, 'rec-v1', grupos, titulos, controle, 7, AGORA)
+    regras.ativar(banco, 'rec-v1', 7, AGORA, 'aceite')
+    banco.commit()
+    return regras.ler_marcas(banco)
+
+
+def _item(titulo=777, grupo='G001', rec=1, c47=1, motivo='Mensalidade nova', empresa=1):
+    return {'empresa': empresa, 'titulo': titulo, 'grupo': grupo, 'recorrente': rec, 'cenario_47': c47, 'motivo': motivo}
+
+
+def test_revisao_grava_a_parte_e_a_mais_recente_vale(banco):
+    marcas = _ativa(banco)
+    assert (marcas.inicio, marcas.corte) == (date(2026, 1, 5), date(2026, 3, 5))
+    fila = {(1, 777): (10, 'G001')}
+    assert regras.registrar_revisoes(banco, marcas, [_item()], fila, REVISOR, AGORA) == 1
+    banco.commit()
+    marcas = regras.ler_marcas(banco)
+    marca = regras.marca_do_titulo(marcas, 1, 777, 10)
+    assert (marca['vinculo'], marca['recorrente'], marca['nome_grupo']) == (True, 1, 'FOLHA PJ')
+    assert marca['revisao']['revisor'] == 'Revisora Fictícia'
+    assert regras.marca_do_titulo(marcas, 1, 100, 10)['revisao'] is None
+    # Rever: nova linha, sem apagar a anterior.
+    regras.registrar_revisoes(
+        banco, marcas, [_item(grupo='F010', rec=0, c47=0, motivo='Multa avulsa')], fila, REVISOR,
+        datetime(2026, 12, 21, 11, 0),
+    )
+    banco.commit()
+    linhas = regras.listar_revisoes(banco, 'rec-v1')
+    assert [(r['grupo'], r['grupo_sugerido']) for r in linhas] == [('F010', 'G001'), ('G001', 'G001')]
+    assert regras.marca_do_titulo(regras.ler_marcas(banco), 1, 777, 10)['recorrente'] == 0
+    assert banco.execute(text('SELECT COUNT(*) FROM api_prontocardio.contas_pagar_recorrencia_titulos')).scalar() == 5
+
+
+@pytest.mark.parametrize(('item', 'trecho'), [
+    (_item(titulo=100), 'já classificado no pacote'),
+    (_item(titulo=555), 'não está na fila'),
+    (_item(grupo='G999'), 'não existe na versão'),
+    (_item(rec=1, c47=0), 'exige o cenário 47'),
+    (_item(motivo=' '), 'informe o motivo'),
+])
+def test_revisao_invalida_e_recusada(banco, item, trecho):
+    marcas = _ativa(banco)
+    with pytest.raises(regras.RevisaoInvalida) as erro:
+        regras.registrar_revisoes(banco, marcas, [item], {(1, 777): (10, None), (1, 100): (10, None)}, REVISOR, AGORA)
+    assert trecho in erro.value.erros[0]
+
+
+def _historico_sugestao():
+    def h(empresa, fornecedor, natureza, grupo, rec, c47, mes, motivo='Operação mensal'):
+        return {'empresa': empresa, 'fornecedor': fornecedor, 'natureza': natureza, 'lancamento': date(2026, mes, 1),
+                'marca': {'grupo': grupo, 'recorrente': rec, 'cenario_47': c47, 'motivo': motivo}}
+
+    return [
+        h(1, 10, 'SERVICOS', 'G001', 1, 1, 1), h(1, 10, 'SERVICOS', 'G001', 1, 1, 2),
+        h(1, 10, 'MULTAS', 'F010', 0, 0, 3, 'Ajuste ou multa'),
+        h(2, 10, 'SERVICOS', 'G002', 1, 1, 4),
+    ]
+
+
+def test_sugestao_do_mais_especifico_ao_mais_amplo():
+    grupos = {'G001': {'nome': 'FOLHA PJ'}, 'F010': {'nome': 'AVULSOS'}, 'G002': {'nome': 'LOCACAO'}}
+    indices = regras.indice_de_sugestao(_historico_sugestao())
+
+    def sugestao(empresa, fornecedor, natureza):
+        return regras.sugerir({'empresa': empresa, 'fornecedor': fornecedor, 'natureza': natureza}, indices, grupos)
+
+    servico = sugestao(1, 10, 'SERVICOS')
+    assert (servico['grupo'], servico['recorrente'], servico['base']) == ('G001', 1, 'empresa, fornecedor e natureza')
+    multa = sugestao(1, 10, 'MULTAS')
+    assert (multa['grupo'], multa['recorrente'], multa['motivo']) == ('F010', 0, 'Ajuste ou multa')
+    nova_natureza = sugestao(1, 10, 'OUTRA')
+    assert (nova_natureza['grupo'], nova_natureza['base'], nova_natureza['participacao_pct']) == ('G001', 'empresa e fornecedor', 67)
+    outra_empresa = sugestao(3, 10, 'SERVICOS')
+    assert outra_empresa['base'] == 'fornecedor em outra empresa'
+    assert sugestao(1, 99, 'SERVICOS') is None
+
+
+def _mv(empresa, fornecedor, titulo, dia, natureza='SERVICOS'):
+    return {'empresa': empresa, 'fornecedor': fornecedor, 'nome_fornecedor': f'FORNECEDOR {fornecedor}', 'titulo': titulo,
+            'documento': f'D{titulo}', 'lancamento': dia, 'bruto_cent': 1000, 'liquido_cent': 1000, 'parcelas': 1,
+            'natureza': natureza}
+
+
+def test_fila_de_revisao_e_validacao(banco, monkeypatch):
+    _ativa(banco)
+    periodo = [
+        _mv(1, 10, 100, date(2026, 1, 5)), _mv(1, 10, 101, date(2026, 2, 5)),
+        _mv(1, 10, 102, date(2026, 2, 5), 'MULTAS'),
+        _mv(1, 10, 150, date(2026, 2, 20)),  # fora do pacote no período: segue em Todas
+    ]
+    posteriores = [
+        _mv(1, 10, 300, date(2026, 3, 9)), _mv(1, 10, 302, date(2026, 3, 9), 'MULTAS'),
+        _mv(1, 55, 301, date(2026, 3, 8)),
+    ]
+    lidos = []
+
+    def titulos_mv(_oracle, inicio, fim):
+        lidos.append((inicio, fim))
+        return periodo if inicio == date(2026, 1, 5) else posteriores
+
+    monkeypatch.setattr(rota, '_titulos_mv', titulos_mv)
+    monkeypatch.setattr(rota, '_hoje', lambda: date(2026, 3, 10))
+    fila = rota.fila_de_revisao(None, banco, None, empresa=None, q=None, sem_historico=False)
+    assert lidos == [(date(2026, 1, 5), date(2026, 3, 6)), (date(2026, 3, 6), date(2026, 3, 11))]
+    assert [(t['titulo'], t['sugestao']['grupo'], t['sugestao']['recorrente']) for t in fila['titulos']] == [
+        (302, 'F010', 0), (300, 'G001', 1),
+    ]
+    assert fila['quantidades'] == {'fila': 3, 'com_sugestao': 2, 'sem_historico': 1, 'revisados': 0}
+    completa = rota.fila_de_revisao(None, banco, None, empresa=None, q='301', sem_historico=True)
+    assert [(t['titulo'], t['sugestao']) for t in completa['titulos']] == [(301, None)]
+    payload = rota.RevisaoInput(itens=[rota.ItemRevisao(**_item(titulo=300))])
+    assert rota.validar_revisao(payload, REVISOR, banco, None)['gravados'] == 1
+    depois = rota.fila_de_revisao(None, banco, None, empresa=None, q=None, sem_historico=False)
+    assert [t['titulo'] for t in depois['titulos']] == [302]
+    assert depois['quantidades']['revisados'] == 1
+    # Já revisado: pode ser revisto; título do pacote e fora do pacote no período, não.
+    rota.validar_revisao(rota.RevisaoInput(itens=[rota.ItemRevisao(**_item(titulo=300, rec=0))]), REVISOR, banco, None)
+    for titulo in (101, 150):
+        with pytest.raises(HTTPException) as erro:
+            rota.validar_revisao(rota.RevisaoInput(itens=[rota.ItemRevisao(**_item(titulo=titulo))]), REVISOR, banco, None)
+        assert erro.value.status_code == 422
+    revisoes = rota.historico_de_revisoes(None, banco)['revisoes']
+    assert [(r['titulo'], r['recorrente'], r['vigente']) for r in revisoes] == [(300, 0, True), (300, 1, False)]
+
+
+def test_revisao_so_para_o_financeiro():
+    with pytest.raises(HTTPException) as erro:
+        rota.revisor(SimpleNamespace(perfil='usuario', telas_permitidas=['contas_pagar_operacao']))
+    assert erro.value.status_code == 403
+    assert rota.revisor(SimpleNamespace(perfil='usuario', telas_permitidas=['contas_pagar_gestao']))
+    assert rota.revisor(SimpleNamespace(perfil='ti', telas_permitidas=[]))
+
+
+def test_busca_por_grupo_titulo_e_documento_no_filtro(operacao):
+    grupo = _por_codigo(_listar(recorrencia='recorrentes', q='folha'))
+    assert list(grupo) == [10]
+    assert [t['codigo_contas_pagar'] for t in grupo[10]['titulos']] == [100, 101]
+    assert grupo[10]['recorrencia']['selo'] == 'Misto'  # selo antes da busca
+    assert list(_por_codigo(_listar(recorrencia='cenario_47', q='103'))) == [11]
+    assert [t['codigo_contas_pagar'] for t in _por_codigo(_listar(recorrencia='recorrentes', q='nf101'))[10]['titulos']] == [101]
+    assert list(_por_codigo(_listar(recorrencia='recorrentes', q='g002'))) == [20]
+    # Na visão Todas a busca segue por fornecedor.
+    assert _listar(q='folha')['fornecedores'] == []

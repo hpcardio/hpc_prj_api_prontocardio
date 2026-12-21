@@ -132,6 +132,7 @@ def _evento(**campos) -> dict:
         'recorrente': False, 'acordo': False, 'interno': False, 'estimado': False,
         'presumido': False, 'transitoria': False, 'recorrencia': None, 'descricao': None,
         'observacao': None, 'conta': None, 'vencimento': None, 'cd_fornecedor': None,
+        'origem_recorrencia': None, 'grupo_recorrencia': None,
         **campos,
     }
 
@@ -355,6 +356,7 @@ class Base:
     series: dict = field(default_factory=dict)
     previsoes_compra: list[dict] = field(default_factory=list)
     recebidas_sem_credito: dict = field(default_factory=lambda: {'qtd': 0, 'valor': 0})
+    versao_recorrencia: str | None = None
 
 
 def classificar_movimentos(movimentos, hoje: date) -> list[dict]:
@@ -374,6 +376,36 @@ def marcar_recorrentes(eventos, series) -> None:
         if evento['direcao'] == SAIDA and _chave(evento) in series:
             evento['recorrente'] = True
             evento['recorrencia'] = series[_chave(evento)]
+
+
+# Origem da despesa pela classificação versionada de recorrentes (o mesmo
+# atalho da Operação). Não se confunde com ``recorrente``, que é a série
+# estimada pelos pagamentos. O acordo é separado primeiro: parcela de acordo
+# com origem recorrente sai do subtotal de operação.
+ORIGENS = ('recorrente', 'recorrente_acordo', 'fora', 'sem_vinculo')
+
+
+def em_acordo(evento) -> bool:
+    return evento['acordo'] or evento['natureza'] == ACORDOS
+
+
+def marcar_origem(eventos, marca_do_titulo) -> None:
+    """``marca_do_titulo(evento)``: marca da versão ativa (ou None para
+    eventos que não são título do contas a pagar)."""
+    for evento in eventos:
+        if evento['direcao'] != SAIDA or evento['titulo'] is None or evento['estimado']:
+            continue
+        marca = marca_do_titulo(evento)
+        if marca is None:
+            continue
+        if not marca['vinculo']:
+            origem = 'sem_vinculo'
+        elif marca['recorrente']:
+            origem = 'recorrente_acordo' if em_acordo(evento) else 'recorrente'
+        else:
+            origem = 'fora'
+        evento['origem_recorrencia'] = origem
+        evento['grupo_recorrencia'] = marca['nome_grupo'] or marca['grupo']
 
 
 def periodos(hoje: date, horizonte: int, agrupar: str) -> list[dict]:
@@ -488,6 +520,19 @@ class Visao:
             ),
         }
 
+    def origem_recorrencia(self) -> dict | None:
+        """Saídas projetadas por origem (classificação de recorrentes)."""
+        if self.base.versao_recorrencia is None:
+            return None
+        somas = {origem: {'qtd': 0, 'valor': 0} for origem in (*ORIGENS, 'nao_classificado')}
+        for evento in self.da_fase(PROJETADO):
+            if evento['direcao'] != SAIDA or evento['estimado']:
+                continue
+            soma = somas[evento['origem_recorrencia'] or 'nao_classificado']
+            soma['qtd'] += 1
+            soma['valor'] += evento['valor']
+        return {'versao': self.base.versao_recorrencia, **somas}
+
     def rotulo_realizado(self) -> str:
         hoje = self.base.hoje
         return f'01–{hoje:%d/%m}' if hoje.day > 1 else f'{hoje:%d/%m}'
@@ -591,7 +636,7 @@ class Visao:
             'saldo': [*saldos, saldos[-1]],
         }
 
-    def lancamentos(self, *, fase=None, tipo=None, natureza=None, busca=None) -> list[dict]:
+    def lancamentos(self, *, fase=None, tipo=None, natureza=None, busca=None, origem=None) -> list[dict]:
         """Todos os registros do filtro, inclusive repasses entre empresas."""
         termo = normalizar(busca)
         testes = {
@@ -608,6 +653,7 @@ class Visao:
             if (not fase or e['fase'] == fase)
             and (not tipo or testes[tipo](e))
             and (not natureza or e['natureza'] == natureza)
+            and (not origem or e['origem_recorrencia'] == origem)
             and (not termo or termo in normalizar(e['nome'], e['documento'], e['titulo'], e['id']))
         ]
         return sorted(resultado, key=lambda e: (e['data'] or date.max, e['id']))

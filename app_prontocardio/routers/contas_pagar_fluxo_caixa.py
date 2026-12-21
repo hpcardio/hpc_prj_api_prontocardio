@@ -9,6 +9,9 @@ recortam, e todos os totais são calculados aqui, nunca na página exibida.
 Fontes: títulos e pagamentos do MV; remessas do Fluxo do recebimento; saldo
 do último extrato enviado em Extratos e baixa. Conta sem extrato tem saldo
 desconhecido (``None``), não zero.
+
+Com CP_RECORRENTES_HABILITADO e uma versão ativa, cada título do contas a
+pagar recebe a origem da classificação de recorrentes (filtro ``origem``).
 """
 
 import json
@@ -25,7 +28,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from app_prontocardio.database import FETCH_ROWS_OPTION
 from app_prontocardio.models import Usuario
 from app_prontocardio.panel_cache import CacheBusyError, SingleFlightTTLCache
-from app_prontocardio.routers.contas_pagar import PROCESSO_PROVISAO_OC
+from app_prontocardio.routers.contas_pagar import (
+    PROCESSO_PROVISAO_OC,
+    recorrencia_habilitada,
+)
 from app_prontocardio.routers.contas_pagar_extratos import contas_mv
 from app_prontocardio.routers.contas_pagar_nfse import (
     SessionOracle,
@@ -34,6 +40,7 @@ from app_prontocardio.routers.contas_pagar_nfse import (
 )
 from app_prontocardio.routers.contas_receber import fluxo_montado
 from app_prontocardio.services import fluxo_caixa as regras
+from app_prontocardio.services import recorrencia as recorrencia_svc
 from app_prontocardio.services.contas_receber_fluxo import (
     SITUACOES_RECEBIDAS,
     liquido_do_item,
@@ -257,6 +264,7 @@ def montar_base(oracle, postgres, agora: datetime) -> regras.Base:
     ]
     series = regras.series_recorrentes(pagamentos, hoje)
     regras.marcar_recorrentes(eventos, series)
+    versao_recorrencia = _marcar_origem(postgres, eventos)
     return regras.Base(
         hoje=hoje,
         capturado_em=agora.isoformat(timespec='seconds'),
@@ -272,7 +280,36 @@ def montar_base(oracle, postgres, agora: datetime) -> regras.Base:
             'qtd': len(sem_credito),
             'valor': sum(regras.centavos(liquido_do_item(i)) for i in sem_credito),
         },
+        versao_recorrencia=versao_recorrencia,
     )
+
+
+def _marcar_origem(postgres, eventos) -> str | None:
+    """Origem pela versão ativa de recorrentes; sem ela (ou com o recurso
+    desligado), a tela segue como antes."""
+    if not recorrencia_habilitada():
+        return None
+    try:
+        marcas = recorrencia_svc.marcas.obter(postgres)
+    except SQLAlchemyError:
+        postgres.rollback()
+        return None
+    if marcas.versao is None:
+        return None
+
+    def marca(evento):
+        if not evento['id'].startswith(('CP-', 'PG-')):
+            return None
+        fornecedor = evento['cd_fornecedor']
+        return recorrencia_svc.marca_do_titulo(
+            marcas,
+            evento['empresa'],
+            evento['titulo'],
+            int(fornecedor) if fornecedor is not None else None,
+        )
+
+    regras.marcar_origem(eventos, marca)
+    return marcas.versao
 
 
 _cache_base: SingleFlightTTLCache[date, regras.Base] = SingleFlightTTLCache(
@@ -340,6 +377,7 @@ def resumo(visao: VisaoDaTela):
         'matriz': visao.matriz(),
         'contas': visao.contas,
         'pendencias': visao.pendencias(),
+        'origem_recorrencia': visao.origem_recorrencia(),
     }
 
 
@@ -379,13 +417,14 @@ def lancamentos(
     fase: Literal['realizado', 'projetado', 'aberto', 'sem_programacao', 'baixa_futura'] | None = None,
     tipo: Literal['entrada', 'saida', 'acordo', 'recorrente', 'interno', 'presumido', 'transitoria'] | None = None,
     natureza: Annotated[str | None, Query(max_length=40)] = None,
+    origem: Literal[regras.ORIGENS] | None = None,
     q: Annotated[str | None, Query(max_length=80)] = None,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 25,
     exportar: bool = False,
 ):
     """Registros do filtro. Os totais consideram todas as páginas."""
-    eventos = visao.lancamentos(fase=fase, tipo=tipo, natureza=natureza, busca=q)
+    eventos = visao.lancamentos(fase=fase, tipo=tipo, natureza=natureza, busca=q, origem=origem)
     inicio = (page - 1) * page_size
     pagina = eventos if exportar else eventos[inicio:inicio + page_size]
     return {

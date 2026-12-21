@@ -9,6 +9,10 @@
   lançamentos dos mesmos fornecedores fora do pacote ou depois do corte.
 - Histórico: mês de lançamento, pagos e em aberto, bruto uma vez por título e
   líquido (soma de VL_DUPLICATA) com os valores atuais do MV.
+- Revisão (financeiro: tela Gestão, TI e administrador): títulos lançados
+  depois do corte, sem classificação na versão ativa, com o grupo sugerido
+  pelo histórico; a validação grava revisor, data, motivo e versão no
+  PostgreSQL oficial, sem alterar o pacote nem o MV.
 
 O atalho "Recorrentes" da Operação usa as marcas da versão ativa (ver
 routers/contas_pagar.py) e liga com CP_RECORRENTES_HABILITADO.
@@ -44,6 +48,8 @@ router = APIRouter(
 
 PERFIS_GESTAO = {'ti', 'administrador'}
 TELA_OPERACAO = 'contas_pagar_operacao'
+TELA_REVISAO = 'contas_pagar_gestao'
+MAX_REVISOES = 500
 DIAS_MAXIMOS = 366
 LIMITE_LISTA = 500
 CENARIOS_HISTORICO = ('recorrente', 'cenario_47', 'fora', 'todos')
@@ -72,8 +78,22 @@ def leitor(usuario: UsuarioAtual) -> Usuario:
     return usuario
 
 
+def revisor(usuario: UsuarioAtual) -> Usuario:
+    """Validação dos títulos novos: o financeiro (tela Gestão), TI e
+    administrador."""
+    telas = usuario.telas_permitidas
+    if usuario.perfil in PERFIS_GESTAO or TELA_REVISAO in (
+        TELAS_PADRAO if telas is None else telas
+    ):
+        return usuario
+    raise HTTPException(
+        HTTPStatus.FORBIDDEN, 'Só o financeiro (tela Gestão) revisa títulos.'
+    )
+
+
 Gestor = Annotated[Usuario, Depends(gestor)]
 Leitor = Annotated[Usuario, Depends(leitor)]
+Revisor = Annotated[Usuario, Depends(revisor)]
 
 
 def _agora() -> datetime:
@@ -179,7 +199,8 @@ SELECT c.cd_multi_empresa AS empresa,
        MAX(TRUNC(c.dt_lancamento)) AS lancamento,
        MAX(ROUND(c.vl_bruto_conta * 100)) AS bruto_cent,
        MAX(p.liquido_cent) AS liquido_cent,
-       MAX(NVL(p.parcelas, 0)) AS parcelas
+       MAX(NVL(p.parcelas, 0)) AS parcelas,
+       MAX(cl.ds_class_conta_fnfi) AS classificacao
   FROM dbamv.con_pag c
   LEFT JOIN (
        SELECT i.cd_con_pag,
@@ -192,6 +213,8 @@ SELECT c.cd_multi_empresa AS empresa,
         GROUP BY i.cd_con_pag
   ) p ON p.cd_con_pag = c.cd_con_pag
   LEFT JOIN dbamv.fornecedor f ON f.cd_fornecedor = c.cd_fornecedor
+  LEFT JOIN dbamv.classificacao_conta_fnfi cl
+         ON cl.cd_class_conta_fnfi = c.cd_class_conta_fnfi
  WHERE c.dt_lancamento >= :inicio
    AND c.dt_lancamento < :fim_exclusivo
  GROUP BY c.cd_multi_empresa, c.cd_fornecedor, c.cd_con_pag
@@ -233,6 +256,8 @@ def _titulos_mv(oracle, inicio: date, fim_exclusivo: date) -> list[dict]:
                 if linha['liquido_cent'] is not None
                 else None,
                 'parcelas': int(linha['parcelas'] or 0),
+                'natureza': (linha.get('classificacao') or '').strip()
+                or 'Sem classificação',
             }
             for de, ate in _trimestres(inicio, fim_exclusivo)
             for linha in read_payables_rows(
@@ -563,3 +588,181 @@ def historico_titulos(  # noqa: PLR0913, PLR0917
             {**t, 'lancamento': t['lancamento'].isoformat()} for t in lista
         ],
     }
+
+
+# ---------------------------------------------------------------- revisão
+
+
+def _marcas_ativas(session) -> regras.Marcas:
+    marcas = regras.marcas.obter(session)
+    session.commit()
+    if marcas.versao is None:
+        raise HTTPException(
+            HTTPStatus.CONFLICT, 'Nenhuma versão de recorrentes está ativa.'
+        )
+    return marcas
+
+
+def _fila_de_revisao(oracle, marcas: regras.Marcas):
+    """(fila, revisados): títulos lançados depois do corte sem marca na
+    versão ativa, com a sugestão; e os já revisados, que podem ser revistos.
+
+    Os títulos do período do pacote que ficaram fora dele não entram: a
+    seleção foi do financeiro, e eles seguem "Em revisão" na visão Todas.
+    A sugestão usa os títulos já classificados (pacote e revisões), com a
+    natureza (classificação) atual do MV.
+    """
+    fim_pacote = marcas.corte + timedelta(days=1)
+    hoje = _hoje()
+    periodo = _titulos_mv(oracle, marcas.inicio, fim_pacote)
+    posteriores = (
+        _titulos_mv(oracle, fim_pacote, hoje + timedelta(days=1))
+        if hoje >= fim_pacote
+        else []
+    )
+    historico, fila, revisados = [], [], {}
+    for t in periodo:
+        marca = marcas.titulos.get((t['empresa'], t['titulo']))
+        if marca is not None and marca['fornecedor'] in {
+            None,
+            t['fornecedor'],
+        }:
+            historico.append({**t, 'marca': marca})
+    for t in posteriores:
+        marca = marcas.titulos.get((t['empresa'], t['titulo']))
+        if marca is None:
+            fila.append(t)
+        elif 'revisao' in marca:
+            revisados[t['empresa'], t['titulo']] = t
+            historico.append({**t, 'marca': marca})
+    indices = regras.indice_de_sugestao(historico)
+    for t in [*fila, *revisados.values()]:
+        t['sugestao'] = regras.sugerir(t, indices, marcas.grupos)
+    return fila, revisados
+
+
+def _titulo_json(t: dict) -> dict:
+    return {
+        **{k: v for k, v in t.items() if k != 'marca'},
+        'lancamento': t['lancamento'].isoformat(),
+    }
+
+
+@router.get('/revisao')
+def fila_de_revisao(  # noqa: PLR0913, PLR0917
+    _: Revisor,
+    session: SessionPostgres,
+    oracle: SessionOracle,
+    empresa: Annotated[int | None, Query(ge=1)] = None,
+    q: Annotated[str | None, Query(max_length=120)] = None,
+    sem_historico: bool = False,
+):
+    """Títulos à espera da validação do financeiro.
+
+    Por padrão, só os que têm sugestão (fornecedor com histórico); com
+    ``sem_historico``, também os demais, para classificar à mão.
+    """
+    marcas = _marcas_ativas(session)
+    fila, revisados = _fila_de_revisao(oracle, marcas)
+    termo = (q or '').strip().upper()
+
+    def combina(t):
+        if empresa is not None and t['empresa'] != empresa:
+            return False
+        if not termo:
+            return True
+        if termo.isdigit():
+            return int(termo) in {t['fornecedor'], t['titulo']} or (
+                termo == str(t['documento'] or '').strip()
+            )
+        return termo in (t['nome_fornecedor'] or '').upper()
+
+    selecionados = [t for t in fila if combina(t)]
+    com_sugestao = [t for t in selecionados if t['sugestao']]
+    lista = selecionados if sem_historico else com_sugestao
+    lista.sort(key=lambda t: (t['lancamento'], t['titulo']), reverse=True)
+    return {
+        'versao': marcas.versao,
+        'inicio': marcas.inicio.isoformat(),
+        'corte': marcas.corte.isoformat(),
+        'quantidades': {
+            'fila': len(selecionados),
+            'com_sugestao': len(com_sugestao),
+            'sem_historico': len(selecionados) - len(com_sugestao),
+            'revisados': len(revisados),
+        },
+        'grupos': [
+            {**g, 'tem_recorrencia': int(g['tem_recorrencia'])}
+            for g in sorted(marcas.grupos.values(), key=lambda g: g['grupo'])
+        ],
+        'titulos': [_titulo_json(t) for t in lista[:LIMITE_LISTA]],
+        'limitado': len(lista) > LIMITE_LISTA,
+    }
+
+
+class ItemRevisao(BaseModel):
+    empresa: int = Field(ge=1)
+    titulo: int = Field(ge=1)
+    grupo: str = Field(max_length=regras.MAX_GRUPO)
+    recorrente: int = Field(ge=0, le=1)
+    cenario_47: int = Field(ge=0, le=1)
+    motivo: str = Field(max_length=300)
+
+
+class RevisaoInput(BaseModel):
+    itens: list[ItemRevisao] = Field(min_length=1, max_length=MAX_REVISOES)
+
+
+@router.post('/revisao', status_code=HTTPStatus.CREATED)
+def validar_revisao(
+    payload: RevisaoInput,
+    usuario: Revisor,
+    session: SessionPostgres,
+    oracle: SessionOracle,
+):
+    """Grava a validação. O fornecedor vem do MV, nunca do formulário."""
+    marcas = _marcas_ativas(session)
+    fila, revisados = _fila_de_revisao(oracle, marcas)
+    fornecedores = {
+        (t['empresa'], t['titulo']): (
+            t['fornecedor'],
+            (t['sugestao'] or {}).get('grupo'),
+        )
+        for t in [*fila, *revisados.values()]
+        if t['fornecedor'] is not None
+    }
+    try:
+        gravados = regras.registrar_revisoes(
+            session,
+            marcas,
+            [item.model_dump() for item in payload.itens],
+            fornecedores,
+            usuario,
+            _agora(),
+        )
+    except regras.RevisaoInvalida as exc:
+        session.rollback()
+        raise HTTPException(
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            {'mensagem': 'Revisão recusada.', 'erros': exc.erros},
+        ) from exc
+    session.commit()
+    return {'versao': marcas.versao, 'gravados': gravados}
+
+
+@router.get('/revisoes')
+def historico_de_revisoes(_: Revisor, session: SessionPostgres):
+    """Todas as validações da versão ativa (inclusive as substituídas)."""
+    marcas = _marcas_ativas(session)
+    linhas = regras.listar_revisoes(session, marcas.versao)
+    session.commit()
+    vigentes = set()
+    resultado = []
+    for linha in linhas:
+        chave = (linha['empresa'], linha['titulo'])
+        resultado.append({
+            **_versao_json(linha),
+            'vigente': chave not in vigentes,
+        })
+        vigentes.add(chave)
+    return {'versao': marcas.versao, 'revisoes': resultado[: LIMITE_LISTA * 4]}
