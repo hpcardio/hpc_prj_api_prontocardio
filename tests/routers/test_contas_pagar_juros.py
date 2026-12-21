@@ -1,7 +1,7 @@
 # ruff: noqa: PLR2004, E501
 """Juros pagos no MV: regras de soma e rota, com MV falso (dados fictícios)."""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -88,7 +88,8 @@ def test_sql_do_pacote_tem_so_os_parametros_de_periodo():
     assert "a.tp_desc_acres = 'A' AND a.cd_desc_acres IN (1, 7)" in texto
     assert 'r.cd_item_res IN (19, 37, 175)' in texto
     assert 'p.cd_pagcon_pag = 95082' in texto
-    assert texto.count("REGEXP_LIKE(") == 10
+    assert texto.count("REGEXP_LIKE(") == 5
+    assert texto.count("'MULTA') > 0") == 5
     assert 'p.vl_acrescimo' in texto
     assert 'c.vl_acrescimo' not in texto
 
@@ -125,6 +126,7 @@ def test_rota_resume_e_reaproveita_a_consulta(mv):
     dados = cliente.get(URL, params={'inicio': '2026-01-01', 'fim': '2026-03-31'}).json()
 
     assert mv['parametros'] == {'inicio': '2026-01-01', 'fim': '2026-03-31'}
+    assert mv['leituras'] == 1
     assert dados['total'] == '73.95'
     assert dados['baixas_com_juros'] == 4
     assert dados['composicao']['rateio'] == {'valor': '56.20', 'baixas': 1}
@@ -136,6 +138,17 @@ def test_rota_resume_e_reaproveita_a_consulta(mv):
     filtrado = cliente.get(URL, params={'inicio': '2026-01-01', 'fim': '2026-03-31', 'empresa': 1}).json()
     assert filtrado['total'] == '17.75'
     assert mv['leituras'] == 1
+
+
+def test_ano_lido_em_trimestres():
+    periodos = list(rota._trimestres(date(2026, 1, 1), date(2026, 12, 18)))
+    assert periodos == [
+        (date(2026, 1, 1), date(2026, 3, 31)), (date(2026, 4, 1), date(2026, 6, 30)),
+        (date(2026, 7, 1), date(2026, 9, 30)), (date(2026, 10, 1), date(2026, 12, 18)),
+    ]
+    assert list(rota._trimestres(date(2026, 11, 15), date(2027, 2, 2))) == [
+        (date(2026, 11, 15), date(2027, 1, 31)), (date(2027, 2, 1), date(2027, 2, 2)),
+    ]
 
 
 def test_fim_limitado_a_hoje_e_periodo_maximo(mv):

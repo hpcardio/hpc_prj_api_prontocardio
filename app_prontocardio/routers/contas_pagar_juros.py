@@ -5,7 +5,7 @@ feita uma vez por período e guardada por alguns minutos; empresa e busca só
 recortam esse resultado, antes de qualquer soma.
 """
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from http import HTTPStatus
 from typing import Annotated
 
@@ -54,12 +54,26 @@ def _hoje() -> date:
     return datetime.now(FUSO_HOSPITAL).date()
 
 
+def _trimestres(inicio: date, fim: date):
+    """Períodos de até três meses: cada leitura fica abaixo dos 20 s."""
+    atual = inicio
+    while atual <= fim:
+        mes = atual.month + 3
+        proximo = date(atual.year + (mes - 1) // 12, (mes - 1) % 12 + 1, 1)
+        yield atual, min(fim, proximo - timedelta(days=1))
+        atual = proximo
+
+
 def _ler(oracle, inicio: date, fim: date) -> tuple:
-    linhas = read_payables_rows(
-        oracle,
-        juros_mv.SQL_JUROS,
-        {'inicio': inicio.isoformat(), 'fim': fim.isoformat()},
-    )
+    linhas = [
+        linha
+        for de, ate in _trimestres(inicio, fim)
+        for linha in read_payables_rows(
+            oracle,
+            juros_mv.SQL_JUROS,
+            {'inicio': de.isoformat(), 'fim': ate.isoformat()},
+        )
+    ]
     empresas = read_payables_rows(oracle, juros_mv.SQL_EMPRESAS, {})
     return (
         [juros_mv.normalizar(linha) for linha in linhas],

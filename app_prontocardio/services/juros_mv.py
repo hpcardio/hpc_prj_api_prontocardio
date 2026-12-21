@@ -34,9 +34,23 @@ _CAMPOS_TEXTO = (
 )
 
 
-def _algum(padrao: str) -> str:
+def _cita_juros() -> str:
+    """Texto cita juros em algum campo. O INSTR descarta antes do
+    REGEXP_LIKE os textos sem JUR/JRS (todo padrão contém um dos dois), o
+    que reduz o custo sem mudar o resultado."""
     return '\n            OR '.join(
-        f"REGEXP_LIKE({campo}, {padrao}, 'i')" for campo in _CAMPOS_TEXTO
+        f"""CASE WHEN INSTR(UPPER({campo}), 'JUR') > 0
+                   OR INSTR(UPPER({campo}), 'JRS') > 0
+              THEN CASE WHEN REGEXP_LIKE({campo}, {_REGEX_JUROS}, 'i')
+                        THEN 1 END END = 1"""
+        for campo in _CAMPOS_TEXTO
+    )
+
+
+def _cita_multa() -> str:
+    # Igual a REGEXP_LIKE(campo, 'MULTA', 'i').
+    return '\n            OR '.join(
+        f"INSTR(UPPER({campo}), 'MULTA') > 0" for campo in _CAMPOS_TEXTO
     )
 
 
@@ -46,9 +60,9 @@ WITH base AS (
         c.cd_multi_empresa, c.cd_fornecedor, c.nr_documento,
         NVL(f.nm_fornecedor, c.ds_fornecedor) fornecedor,
         p.dt_pagamento, i.dt_vencimento, p.cd_con_cor, p.vl_pago, p.vl_acrescimo,
-        CASE WHEN {_algum(_REGEX_JUROS)}
+        CASE WHEN {_cita_juros()}
              THEN 1 ELSE 0 END mencao,
-        CASE WHEN {_algum("'MULTA'")}
+        CASE WHEN {_cita_multa()}
              THEN 1 ELSE 0 END multa,
         -- Exceção da auditoria de 18/12/2026. Não generalizar JR.
         CASE WHEN p.cd_pagcon_pag = 95082 AND c.cd_multi_empresa = 1
