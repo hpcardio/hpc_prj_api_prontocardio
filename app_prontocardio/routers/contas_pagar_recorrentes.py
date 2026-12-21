@@ -202,6 +202,18 @@ _cache_mv: SingleFlightTTLCache[tuple[date, date], list] = (
 )
 
 
+def _trimestres(inicio: date, fim_exclusivo: date):
+    """Períodos de até três meses (fim exclusivo). Um ano de lançamentos
+    (~23 mil títulos) levava 12 s numa leitura; cada trimestre leva ~3 s,
+    longe do limite de 20 s por chamada ao MV."""
+    atual = inicio
+    while atual < fim_exclusivo:
+        mes = atual.month + 3
+        proximo = date(atual.year + (mes - 1) // 12, (mes - 1) % 12 + 1, 1)
+        yield atual, min(proximo, fim_exclusivo)
+        atual = proximo
+
+
 def _titulos_mv(oracle, inicio: date, fim_exclusivo: date) -> list[dict]:
     def carregar():
         return [
@@ -222,10 +234,11 @@ def _titulos_mv(oracle, inicio: date, fim_exclusivo: date) -> list[dict]:
                 else None,
                 'parcelas': int(linha['parcelas'] or 0),
             }
+            for de, ate in _trimestres(inicio, fim_exclusivo)
             for linha in read_payables_rows(
                 oracle,
                 SQL_TITULOS_LANCADOS,
-                {'inicio': inicio, 'fim_exclusivo': fim_exclusivo},
+                {'inicio': de, 'fim_exclusivo': ate},
             )
         ]
 

@@ -1557,13 +1557,19 @@ def _selecionar_por_titulo(  # noqa: PLR0913, PLR0917
     filtros_titulos,
 ):
     """Empresa e recorrência valem por título: os totais dos fornecedores
-    são recalculados só com os títulos que passam, antes de indicadores,
-    paginação e exportação. O selo sai da base antes do filtro."""
+    são recalculados só com os títulos em aberto que passam, antes de
+    indicadores, paginação e exportação. O selo sai da base antes do
+    filtro. Títulos pagos ficam fora (visão Em aberto); o histórico de
+    lançamentos, pagos inclusive, está em /recorrentes/historico."""
     base = [
         titulo
         for titulo in _titulos_da_base(
             oracle,
-            [item['codigo_fornecedor'] for item in fornecedores],
+            [
+                item['codigo_fornecedor']
+                for item in fornecedores
+                if item['saldo_a_pagar'] > 0
+            ],
             filtros_titulos,
         )
         if empresa is None or titulo.get('cd_multi_empresa') == empresa
@@ -1782,7 +1788,9 @@ def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
                 'data_inicio': data_inicio,
                 'data_fim': data_fim,
                 'classificacao': classificacao,
-                'incluir_pagos': incluir_pagos,
+                # Visão Em aberto: com pagos, a leitura completa passava de
+                # 16 s (limite de 20 s por chamada ao MV).
+                'incluir_pagos': False,
                 'excluir_provisoes_oc': excluir_provisoes_oc,
             },
         )

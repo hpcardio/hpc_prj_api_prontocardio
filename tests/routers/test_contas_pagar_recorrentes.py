@@ -321,6 +321,12 @@ def test_recorrentes_recalcula_os_totais_so_com_a_mensalidade(operacao):
     assert 'snapshot' not in operacao
 
 
+def test_filtro_le_so_titulos_em_aberto_mesmo_com_pagos(operacao):
+    _listar(recorrencia='recorrentes', incluir_pagos=True)
+    leituras = [x for x in operacao if isinstance(x, dict)]
+    assert leituras[0]['incluir_pagos'] is False
+
+
 def test_lista_sem_titulos_traz_o_selo_so_com_filtro(operacao):
     com_filtro = _por_codigo(_listar(recorrencia='recorrentes', incluir_titulos=False))
     assert com_filtro[10]['recorrencia']['selo'] == 'Misto'
@@ -408,3 +414,14 @@ def test_historico_por_mes_de_lancamento(monkeypatch):
     titulos = rota.historico_titulos(None, session, None, empresa=1, fornecedor=10, inicio=None, fim=None)
     assert [t['titulo'] for t in titulos['titulos']] == [100, 102, 888]
     assert titulos['titulos'][2]['recorrencia']['vinculo'] is False
+
+
+def test_lancamentos_lidos_por_trimestre():
+    assert list(rota._trimestres(date(2026, 1, 1), date(2026, 12, 19))) == [
+        (date(2026, 1, 1), date(2026, 4, 1)), (date(2026, 4, 1), date(2026, 7, 1)),
+        (date(2026, 7, 1), date(2026, 10, 1)), (date(2026, 10, 1), date(2026, 12, 19)),
+    ]
+    assert list(rota._trimestres(date(2026, 12, 19), date(2026, 12, 22))) == [
+        (date(2026, 12, 19), date(2026, 12, 22)),
+    ]
+    assert list(rota._trimestres(date(2026, 12, 22), date(2026, 12, 22))) == []
