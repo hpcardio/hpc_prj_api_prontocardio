@@ -9,6 +9,12 @@ usa os valores atuais do MV.
 
 Marca de um título: recorrente (1/0), cenario_47 (1/0), grupo e motivo. Sem
 vínculo na versão ativa, o título fica "Em revisão" e continua em "Todas".
+
+Títulos novos (lançados depois do corte do pacote) recebem uma
+sugestão de grupo pelo histórico da empresa, do fornecedor e da natureza, e
+só entram depois da validação do financeiro: a revisão é gravada à parte,
+com revisor, data, motivo e versão, sem alterar o pacote nem apagar
+revisões anteriores (a mais recente vale).
 """
 
 import hashlib
@@ -24,6 +30,7 @@ from sqlalchemy import text
 
 SCHEMA = 'api_prontocardio'
 TABELA_VERSOES = f'{SCHEMA}.contas_pagar_recorrencia_versoes'
+TABELA_REVISOES = f'{SCHEMA}.contas_pagar_recorrencia_revisoes'
 RE_VERSAO = re.compile(r'^[a-z0-9][a-z0-9._-]{2,39}$')
 RE_DATA = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 CENARIOS = ('recorrente', 'cenario_47')
@@ -71,6 +78,25 @@ DDL = (
         motivo varchar(300),
         PRIMARY KEY (versao, empresa, titulo)
     )""",
+    # Só acréscimos: cada validação é uma linha; a mais recente vale.
+    f"""CREATE TABLE IF NOT EXISTS {SCHEMA}.contas_pagar_recorrencia_revisoes (
+        id bigserial PRIMARY KEY,
+        versao varchar(40) NOT NULL,
+        empresa integer NOT NULL,
+        titulo bigint NOT NULL,
+        fornecedor bigint NOT NULL,
+        grupo varchar(40) NOT NULL,
+        recorrente smallint NOT NULL,
+        cenario_47 smallint NOT NULL,
+        motivo varchar(300) NOT NULL,
+        grupo_sugerido varchar(40),
+        revisado_por integer NOT NULL,
+        revisor varchar(200) NOT NULL,
+        revisado_em timestamp NOT NULL
+    )""",
+    f"""CREATE INDEX IF NOT EXISTS ix_cp_recorrencia_revisoes_titulo
+        ON {SCHEMA}.contas_pagar_recorrencia_revisoes
+        (versao, empresa, titulo)""",
 )
 
 
@@ -398,6 +424,8 @@ class Marcas:
     versao: str | None = None
     titulos: dict = field(default_factory=dict)  # (empresa, titulo) -> marca
     grupos: dict = field(default_factory=dict)
+    inicio: date | None = None  # primeiro e último lançamento do pacote
+    corte: date | None = None
 
 
 class _CacheMarcas:
@@ -503,7 +531,218 @@ def ler_marcas_da_versao(session, versao: str) -> Marcas:
             {'versao': versao},
         ).mappings()
     }
-    return Marcas(versao=versao, titulos=titulos, grupos=grupos)
+    for chave, revisao in revisoes_vigentes(session, versao).items():
+        # O pacote não muda: revisão só vale para título fora dele.
+        titulos.setdefault(chave, revisao)
+    inicio, corte = session.execute(
+        text(
+            f"""SELECT MIN(lancamento), MAX(lancamento)
+            FROM {SCHEMA}.contas_pagar_recorrencia_titulos
+            WHERE versao = :versao"""
+        ),
+        {'versao': versao},
+    ).one()
+    return Marcas(
+        versao=versao,
+        titulos=titulos,
+        grupos=grupos,
+        inicio=_como_data(inicio),
+        corte=_como_data(corte),
+    )
+
+
+def _como_data(valor) -> date | None:
+    if isinstance(valor, datetime):
+        return valor.date()
+    if isinstance(valor, str):
+        return date.fromisoformat(valor[:10])
+    return valor
+
+
+# ---------------------------------------------------------------- revisões
+
+
+def listar_revisoes(session, versao: str) -> list[dict]:
+    """Todas as validações da versão, a mais recente primeiro."""
+    garantir_tabelas(session)
+    linhas = session.execute(
+        text(
+            f"""SELECT id, versao, empresa, titulo, fornecedor, grupo,
+            recorrente, cenario_47, motivo, grupo_sugerido, revisado_por,
+            revisor, revisado_em
+            FROM {TABELA_REVISOES}
+            WHERE versao = :versao
+            ORDER BY revisado_em DESC, id DESC"""
+        ),
+        {'versao': versao},
+    ).mappings()
+    return [
+        {
+            **dict(linha),
+            'empresa': int(linha['empresa']),
+            'titulo': int(linha['titulo']),
+            'fornecedor': int(linha['fornecedor']),
+            'recorrente': int(linha['recorrente']),
+            'cenario_47': int(linha['cenario_47']),
+        }
+        for linha in linhas
+    ]
+
+
+def revisoes_vigentes(session, versao: str) -> dict:
+    """(empresa, titulo) -> marca da revisão mais recente."""
+    vigentes = {}
+    for linha in reversed(listar_revisoes(session, versao)):
+        revisado_em = linha['revisado_em']
+        vigentes[linha['empresa'], linha['titulo']] = {
+            'fornecedor': linha['fornecedor'],
+            'grupo': linha['grupo'],
+            'recorrente': linha['recorrente'],
+            'cenario_47': linha['cenario_47'],
+            'motivo': linha['motivo'],
+            'revisao': {
+                'revisor': linha['revisor'],
+                'revisado_em': revisado_em.isoformat()
+                if isinstance(revisado_em, datetime)
+                else str(revisado_em),
+            },
+        }
+    return vigentes
+
+
+class RevisaoInvalida(ValueError):
+    def __init__(self, erros: list[str]):
+        super().__init__('; '.join(erros))
+        self.erros = erros
+
+
+def registrar_revisoes(  # noqa: PLR0913, PLR0917
+    session, marcas_ativas: Marcas, itens, fornecedores, usuario, agora
+) -> int:
+    """Grava a validação do financeiro (uma linha por título).
+
+    ``fornecedores``: (empresa, titulo) -> (fornecedor do MV, grupo
+    sugerido), só para títulos da fila de revisão ou já revisados. Título
+    do pacote é recusado: correção do pacote vai numa nova versão.
+    """
+    garantir_tabelas(session)
+    erros = []
+    linhas = []
+    for item in itens:
+        chave = (item['empresa'], item['titulo'])
+        rotulo = f'Empresa {chave[0]}, título {chave[1]}'
+        atual = marcas_ativas.titulos.get(chave)
+        if atual is not None and 'revisao' not in atual:
+            erros.append(
+                f'{rotulo}: já classificado no pacote;'
+                ' corrija numa nova versão.'
+            )
+            continue
+        if chave not in fornecedores:
+            erros.append(f'{rotulo}: não está na fila de revisão.')
+            continue
+        if item['grupo'] not in marcas_ativas.grupos:
+            erros.append(
+                f'{rotulo}: grupo {item["grupo"]} não existe na versão.'
+            )
+            continue
+        if not 0 <= item['recorrente'] <= item['cenario_47'] <= 1:
+            erros.append(f'{rotulo}: recorrente exige o cenário 47.')
+            continue
+        motivo = (item.get('motivo') or '').strip()
+        if len(motivo) < 3:  # noqa: PLR2004
+            erros.append(f'{rotulo}: informe o motivo.')
+            continue
+        fornecedor, sugerido = fornecedores[chave]
+        linhas.append({
+            'versao': marcas_ativas.versao,
+            'empresa': chave[0],
+            'titulo': chave[1],
+            'fornecedor': fornecedor,
+            'grupo': item['grupo'],
+            'recorrente': item['recorrente'],
+            'cenario_47': item['cenario_47'],
+            'motivo': motivo[:300],
+            'grupo_sugerido': sugerido,
+            'revisado_por': usuario.id,
+            'revisor': (usuario.nome or '')[:200] or f'usuário {usuario.id}',
+            'revisado_em': agora,
+        })
+    if erros:
+        raise RevisaoInvalida(erros[:MAX_ERROS])
+    session.execute(
+        text(
+            f"""INSERT INTO {TABELA_REVISOES}
+            (versao, empresa, titulo, fornecedor, grupo, recorrente,
+             cenario_47, motivo, grupo_sugerido, revisado_por, revisor,
+             revisado_em)
+            VALUES (:versao, :empresa, :titulo, :fornecedor, :grupo,
+                    :recorrente, :cenario_47, :motivo, :grupo_sugerido,
+                    :revisado_por, :revisor, :revisado_em)"""
+        ),
+        linhas,
+    )
+    marcas.limpar()
+    return len(linhas)
+
+
+# Do mais específico ao mais amplo; a natureza é a classificação do MV.
+NIVEIS_SUGESTAO = (
+    (('empresa', 'fornecedor', 'natureza'), 'empresa, fornecedor e natureza'),
+    (('empresa', 'fornecedor'), 'empresa e fornecedor'),
+    (('fornecedor',), 'fornecedor em outra empresa'),
+)
+
+
+def indice_de_sugestao(historico) -> list[dict]:
+    """``historico``: títulos classificados (empresa, fornecedor, natureza,
+    lancamento e marca). Um índice por nível de NIVEIS_SUGESTAO."""
+    indices = []
+    for campos, _ in NIVEIS_SUGESTAO:
+        indice = defaultdict(list)
+        for t in historico:
+            indice[tuple(t[c] for c in campos)].append(t)
+        indices.append(indice)
+    return indices
+
+
+def sugerir(titulo, indices, grupos) -> dict | None:
+    """Grupo mais frequente no nível mais específico com histórico (empate:
+    o lançamento mais recente); recorrente e cenário pela maioria dos
+    títulos do grupo nesse nível. Só sugestão: o financeiro valida."""
+    for (campos, base), indice in zip(NIVEIS_SUGESTAO, indices, strict=True):
+        candidatos = indice.get(tuple(titulo[c] for c in campos))
+        if not candidatos:
+            continue
+        por_grupo = defaultdict(list)
+        for t in candidatos:
+            por_grupo[t['marca']['grupo']].append(t)
+        grupo, lista = max(
+            por_grupo.items(),
+            key=lambda par: (
+                len(par[1]),
+                max(t['lancamento'] for t in par[1]),
+            ),
+        )
+
+        def maioria(campo, lista=lista):
+            return int(sum(t['marca'][campo] for t in lista) * 2 > len(lista))
+
+        motivos = defaultdict(int)
+        for t in lista:
+            motivos[t['marca']['motivo'] or ''] += 1
+        recorrente = maioria('recorrente')
+        return {
+            'grupo': grupo,
+            'nome_grupo': grupos.get(grupo, {}).get('nome'),
+            'recorrente': recorrente,
+            'cenario_47': max(recorrente, maioria('cenario_47')),
+            'motivo': max(motivos, key=lambda m: (motivos[m], m)) or None,
+            'base': base,
+            'titulos_base': len(lista),
+            'participacao_pct': round(len(lista) * 100 / len(candidatos)),
+        }
+    return None
 
 
 marcas = _CacheMarcas()
@@ -528,6 +767,7 @@ def marca_do_titulo(
             'nome_grupo': None,
             'origem_grupo': None,
             'motivo': 'Sem classificação na versão ativa',
+            'revisao': None,
         }
     if marca['fornecedor'] is not None and fornecedor != marca['fornecedor']:
         return {
@@ -538,6 +778,7 @@ def marca_do_titulo(
             'nome_grupo': None,
             'origem_grupo': None,
             'motivo': 'Fornecedor do MV diferente do pacote: revisar',
+            'revisao': None,
         }
     grupo = marcas_ativas.grupos.get(marca['grupo'], {})
     return {
@@ -548,6 +789,8 @@ def marca_do_titulo(
         'nome_grupo': grupo.get('nome'),
         'origem_grupo': grupo.get('origem'),
         'motivo': marca['motivo'],
+        # Validação do financeiro (revisor e data) quando não veio do pacote.
+        'revisao': marca.get('revisao'),
     }
 
 

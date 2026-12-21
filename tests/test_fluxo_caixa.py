@@ -246,3 +246,45 @@ def test_previsao_de_compra_aparece_so_como_pendencia():
     visao = fc.Visao(_base([], previsoes_compra=previsao))
     assert visao.indicadores()['saidas'] == 0
     assert next(p for p in visao.pendencias() if p['codigo'] == 'previsao_compra')['valor'] == 7000
+
+
+def _marca(vinculo=True, recorrente=1, grupo='G001'):
+    return {'vinculo': vinculo, 'recorrente': recorrente, 'grupo': grupo, 'nome_grupo': f'GRUPO {grupo}'}
+
+
+def test_origem_pela_classificacao_separa_o_acordo_primeiro():
+    eventos = fc.eventos_em_aberto([
+        _titulo('100', date(2026, 12, 20)),
+        _titulo('40', date(2026, 12, 21), classificacao='ACORDO'),
+        _titulo('7', date(2026, 12, 22)),
+        _titulo('3', date(2026, 12, 23)),
+        _titulo('9', date(2026, 12, 10)),  # vencido: fica fora da projeção
+    ], HOJE)
+    marcas = {
+        eventos[0]['titulo']: _marca(),
+        eventos[1]['titulo']: _marca(),
+        eventos[2]['titulo']: _marca(recorrente=0, grupo='F010'),
+        eventos[3]['titulo']: _marca(vinculo=False, grupo=None),
+        eventos[4]['titulo']: _marca(),
+    }
+    fc.marcar_origem(eventos, lambda e: marcas.get(e['titulo']))
+    assert [e['origem_recorrencia'] for e in eventos] == [
+        'recorrente', 'recorrente_acordo', 'fora', 'sem_vinculo', 'recorrente',
+    ]
+    visao = fc.Visao(_base(eventos, versao_recorrencia='rec-v1'))
+    origem = visao.origem_recorrencia()
+    assert origem['recorrente'] == {'qtd': 1, 'valor': 10000}
+    assert origem['recorrente_acordo'] == {'qtd': 1, 'valor': 4000}
+    assert (origem['fora']['valor'], origem['sem_vinculo']['valor']) == (700, 300)
+    assert [e['valor'] for e in visao.lancamentos(origem='recorrente')] == [900, 10000]
+    assert fc.Visao(_base(eventos)).origem_recorrencia() is None
+
+
+def test_origem_nao_marca_entrada_nem_estimativa():
+    entrada = fc.eventos_de_recebimento([{
+        'empresa': 1, 'cd_con_rec': 5, 'cd_reccon_rec': 5, 'data': HOJE, 'valor': Decimal('10'),
+    }])
+    chamadas = []
+    fc.marcar_origem(entrada, lambda e: chamadas.append(e) or _marca())
+    assert chamadas == []
+    assert entrada[0]['origem_recorrencia'] is None

@@ -1547,6 +1547,26 @@ def _resumo_recorrencia(titulos, selo) -> dict:
     }
 
 
+def _titulo_combina(titulo, termo: str) -> bool:
+    """Busca do filtro de recorrência: fornecedor (nome ou código), grupo
+    (código ou nome), título ou documento."""
+    if not termo:
+        return True
+    marca = titulo.get('recorrencia') or {}
+    if termo.isdigit() and int(termo) in {
+        titulo['codigo_fornecedor'],
+        titulo.get('codigo_contas_pagar'),
+    }:
+        return True
+    return (
+        termo in str(titulo.get('nome_fornecedor') or '').casefold()
+        or termo
+        == str(titulo.get('numero_documento') or '').strip().casefold()
+        or termo == str(marca.get('grupo') or '').casefold()
+        or termo in str(marca.get('nome_grupo') or '').casefold()
+    )
+
+
 def _selecionar_por_titulo(  # noqa: PLR0913, PLR0917
     oracle,
     fornecedores,
@@ -1555,6 +1575,7 @@ def _selecionar_por_titulo(  # noqa: PLR0913, PLR0917
     recorrencia,
     empresa,
     filtros_titulos,
+    busca=None,
 ):
     """Empresa e recorrência valem por título: os totais dos fornecedores
     são recalculados só com os títulos em aberto que passam, antes de
@@ -1589,6 +1610,7 @@ def _selecionar_por_titulo(  # noqa: PLR0913, PLR0917
             recorrencia != 'mistos'
             or selos.get(titulo['codigo_fornecedor']) == 'Misto'
         )
+        and _titulo_combina(titulo, (busca or '').strip().casefold())
     ]
     agregados = {
         item['codigo_fornecedor']: item
@@ -1707,6 +1729,8 @@ def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
     classificacao = _normalizar_classificacoes(classificacao)
     habilitada, marcas = _marcas_da_requisicao(session, recorrencia)
     filtro_por_titulo = recorrencia != 'todas' or empresa is not None
+    # No filtro de recorrência a busca vale por título (grupo, número).
+    busca_por_titulo = recorrencia != 'todas' and bool((q or '').strip())
     if data_inicio and data_fim and data_inicio > data_fim:
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
@@ -1793,6 +1817,7 @@ def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
                 'incluir_pagos': False,
                 'excluir_provisoes_oc': excluir_provisoes_oc,
             },
+            q if busca_por_titulo else None,
         )
     tratamentos = _tratamentos(session)
 
@@ -1870,7 +1895,7 @@ def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
         # With incluir_pagos, suppliers whose titles are all paid are listed
         # too (after the open ones); the summary above stays on open titles.
         fornecedores if incluir_pagos else vencidos,
-        q,
+        None if busca_por_titulo else q,
         criticidade,
         status,
         codigos_selecionados,
