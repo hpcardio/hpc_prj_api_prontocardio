@@ -3,10 +3,11 @@ import unicodedata
 from datetime import datetime
 from decimal import Decimal
 from http import HTTPStatus
-from typing import Annotated
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import String, and_, cast, false, func, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
@@ -1943,7 +1944,64 @@ def deletar_glosa(
     session: SessionPostgres,
 ):
     registro_glosa = _get_registro_glosa_or_404(glosa_id, session)
+    _desfazer_registro_glosa(registro_glosa, session)
+    session.commit()
 
+    return {'message': 'Registro de glosa desfeito!'}
+
+
+class ExclusaoTratativasLote(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+    tipo: Literal['recurso', 'acato']
+
+
+@router.post(
+    '/glosas/excluir-em-lote',
+    status_code=HTTPStatus.OK,
+)
+def excluir_tratativas_em_lote(
+    payload: ExclusaoTratativasLote,
+    usuario_atual: ValidaUsuarioAtual,
+    session: SessionPostgres,
+):
+    """Desfaz todos os recursos (ou acatos) informados, com a mesma regra da
+    exclusão individual, numa única transação: se um falhar, nenhum é
+    desfeito. Todos precisam ser do tipo informado."""
+    ids = list(dict.fromkeys(payload.ids))
+    registros = {
+        registro.id: registro
+        for registro in session.scalars(
+            select(RegistroGlosa).where(RegistroGlosa.id.in_(ids))
+        ).all()
+    }
+    ausentes = [i for i in ids if i not in registros]
+    if ausentes:
+        raise HTTPException(
+            status_code=HTTPStatus.NOT_FOUND,
+            detail=f'Registros nao encontrados: {ausentes[:20]}.',
+        )
+    outro_tipo = [
+        i for i in ids if registros[i].status_tratativa != payload.tipo
+    ]
+    if outro_tipo:
+        raise HTTPException(
+            status_code=HTTPStatus.CONFLICT,
+            detail=(
+                f'Registros que nao sao {payload.tipo}: {outro_tipo[:20]}. '
+                'Atualize a tela e tente de novo.'
+            ),
+        )
+    for glosa_id in ids:
+        _desfazer_registro_glosa(registros[glosa_id], session)
+        session.flush()
+    session.commit()
+    return {'tipo': payload.tipo, 'excluidos': len(ids)}
+
+
+def _desfazer_registro_glosa(
+    registro_glosa: RegistroGlosa, session: Session
+) -> None:
+    """Regra da exclusão (desfazer) de um recurso ou acato; não confirma."""
     origem = _registros_da_glosa_conciliada(registro_glosa, session)
     if origem is not None:
         conciliacao_remessa, registros = origem
@@ -1980,6 +2038,3 @@ def deletar_glosa(
     else:
         _desfazer_tratativa_glosa_independente(registro_glosa, session)
     registro_glosa.data_criacao = _data_criacao_sao_paulo()
-    session.commit()
-
-    return {'message': 'Registro de glosa desfeito!'}
