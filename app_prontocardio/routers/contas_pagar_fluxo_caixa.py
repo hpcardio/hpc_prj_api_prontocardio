@@ -113,6 +113,8 @@ SQL_PAGAMENTOS = text(f"""
 SELECT {_CAMPOS_TITULO},
        p.cd_pagcon_pag AS cd_pagcon_pag, p.dt_pagamento AS data,
        p.vl_pago - NVL(p.vl_estorno, 0) AS valor, p.cd_caixa AS cd_caixa,
+       i.vl_duplicata AS valor_parcela, NVL(p.vl_acrescimo, 0) AS acrescimo,
+       NVL(p.vl_desconto, 0) AS desconto, TRUNC(c.dt_lancamento) AS lancamento,
        cc.ds_con_cor AS conta_corrente,
        CASE WHEN cc.cd_banco IN ({', '.join(map(str, BANCOS_TRANSITORIOS))}) THEN 1 ELSE 0 END AS transitoria
   FROM dbamv.pagcon_pag p
@@ -165,7 +167,7 @@ def _ler(oracle, sql, parametros=None) -> list[dict]:
     linhas = []
     for linha in read_payables_rows(oracle, sql, parametros or {}):
         dados = dict(linha)
-        for campo in ('vencimento', 'data'):
+        for campo in ('vencimento', 'data', 'lancamento'):
             if campo in dados:
                 dados[campo] = _data(dados[campo])
         linhas.append(dados)
@@ -445,7 +447,7 @@ def _publico(evento, empresas) -> dict:
 def lancamentos(
     visao: VisaoDaTela,
     fase: Literal['realizado', 'projetado', 'aberto', 'sem_programacao', 'baixa_futura'] | None = None,
-    tipo: Literal['entrada', 'saida', 'acordo', 'recorrente', 'interno', 'presumido', 'transitoria'] | None = None,
+    tipo: Literal['entrada', 'saida', 'acordo', 'recorrente', 'interno', 'presumido', 'transitoria', 'divergente'] | None = None,
     natureza: Annotated[str | None, Query(max_length=40)] = None,
     origem: Literal[regras.ORIGENS] | None = None,
     q: Annotated[str | None, Query(max_length=80)] = None,

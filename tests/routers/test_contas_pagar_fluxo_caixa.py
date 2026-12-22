@@ -203,3 +203,24 @@ def test_extrato_mais_recente_da_conta_e_saldo_antigo():
 def test_consultas_so_leem():
     for sql in (rota.SQL_EMPRESAS, rota.SQL_EM_ABERTO, rota.SQL_PAGAMENTOS, rota.SQL_RECEBIMENTOS, rota.SQL_ULTIMOS_EXTRATOS):
         assert sql.text.strip().upper().startswith('SELECT')
+
+
+def test_pagamento_diferente_da_provisao(fontes):
+    hoje = datetime.combine(HOJE, datetime.min.time())
+    fontes['pagamentos'] = [
+        {**_titulo(20, '0', HOJE), 'cd_pagcon_pag': 20, 'data': hoje, 'valor': Decimal('120'),
+         'cd_caixa': None, 'conta_corrente': 'CONTA A', 'transitoria': 0,
+         'valor_parcela': Decimal('100'), 'acrescimo': Decimal('20'), 'desconto': Decimal('0'),
+         'lancamento': hoje - timedelta(30)},
+        {**_titulo(21, '0', HOJE), 'cd_pagcon_pag': 21, 'data': hoje, 'valor': Decimal('50'),
+         'cd_caixa': None, 'conta_corrente': 'CONTA A', 'transitoria': 0,
+         'valor_parcela': Decimal('50'), 'acrescimo': Decimal('0'), 'desconto': Decimal('0'),
+         'lancamento': hoje - timedelta(30)},
+    ]
+    cliente = _cliente()
+    itens = cliente.get(f'{URL}/lancamentos', params={'tipo': 'divergente'}).json()['itens']
+    assert [i['id'] for i in itens] == ['PG-20']
+    assert itens[0]['divergencia']['tipos'] == ['valor']
+    assert itens[0]['divergencia']['diferenca'] == 2000
+    linhas = {linha['id']: linha for linha in cliente.get(f'{URL}/mensal', params={'meses': 1}).json()['linhas']}
+    assert linhas['saida']['divergentes'] == [1]

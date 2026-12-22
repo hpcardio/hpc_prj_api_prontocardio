@@ -28,6 +28,7 @@ from zlib import crc32
 ENTRADA, SAIDA = 'entrada', 'saida'
 REALIZADO, PROJETADO, ABERTO = 'realizado', 'projetado', 'aberto'
 SEM_PROGRAMACAO, BAIXA_FUTURA = 'sem_programacao', 'baixa_futura'
+SABADO = 5
 FASES = (REALIZADO, PROJETADO, ABERTO, SEM_PROGRAMACAO, BAIXA_FUTURA)
 
 CONVENIOS, OUTRAS_ENTRADAS = 'Convênios', 'Outras entradas'
@@ -137,7 +138,7 @@ def _evento(**campos) -> dict:
         'recorrente': False, 'acordo': False, 'interno': False, 'estimado': False,
         'presumido': False, 'transitoria': False, 'recorrencia': None, 'descricao': None,
         'observacao': None, 'conta': None, 'vencimento': None, 'cd_fornecedor': None,
-        'origem_recorrencia': None, 'grupo_recorrencia': None,
+        'origem_recorrencia': None, 'grupo_recorrencia': None, 'divergencia': None,
         **campos,
     }
 
@@ -178,6 +179,50 @@ def eventos_em_aberto(linhas, hoje: date, cnpjs_grupo=frozenset()) -> list[dict]
     ]
 
 
+def _dia_util(data: date) -> date:
+    """Vencimento no sábado ou domingo vale para a segunda-feira seguinte."""
+    while data.weekday() >= SABADO:
+        data += timedelta(days=1)
+    return data
+
+
+def divergencia_da_provisao(linha, data: date, valor: int) -> dict | None:
+    """Compara o pagamento com a parcela provisionada no MV.
+
+    - ``sem_provisao``: título lançado no MV no dia do pagamento ou depois;
+      nunca apareceu na provisão. Nesse caso valor e data não se comparam;
+    - ``valor``: valor pago diferente do valor da parcela (juros, multa,
+      desconto ou pagamento parcial);
+    - ``data``: pago em dia diferente do vencimento (vencimento no fim de
+      semana vale para a segunda-feira seguinte).
+
+    Sem divergência, ou sem os campos da parcela, devolve None.
+    """
+    parcela, vencimento, lancamento = (
+        linha.get('valor_parcela'), linha.get('vencimento'), linha.get('lancamento')
+    )
+    base = {
+        'valor_provisao': None if parcela is None else centavos(parcela),
+        'vencimento': vencimento,
+        'acrescimo': centavos(linha.get('acrescimo') or 0),
+        'desconto': centavos(linha.get('desconto') or 0),
+    }
+    if lancamento is not None and lancamento >= data:
+        return {**base, 'tipos': ['sem_provisao'], 'diferenca': valor, 'dias': 0}
+    tipos = []
+    diferenca = 0 if parcela is None else valor - base['valor_provisao']
+    if diferenca:
+        tipos.append('valor')
+    dias = 0 if vencimento is None else (data - _dia_util(vencimento)).days
+    if vencimento is not None and data != vencimento and dias:
+        tipos.append('data')
+    else:
+        dias = 0
+    if not tipos:
+        return None
+    return {**base, 'tipos': tipos, 'diferenca': diferenca, 'dias': dias}
+
+
 def eventos_de_pagamento(linhas, cnpjs_grupo=frozenset()) -> list[dict]:
     """Pagamentos; a fase é definida em ``montar_base`` pela data."""
     return [
@@ -191,6 +236,7 @@ def eventos_de_pagamento(linhas, cnpjs_grupo=frozenset()) -> list[dict]:
             origem='Pagamento registrado no MV',
             conta=linha.get('conta_corrente') or ('Caixa' if linha.get('cd_caixa') else None),
             transitoria=bool(linha.get('transitoria')),
+            divergencia=divergencia_da_provisao(linha, linha['data'], centavos(linha['valor'])),
         )
         for linha in linhas
     ]
@@ -668,10 +714,12 @@ class Visao:
                 'id': direcao, 'pai': None, 'nivel': 0, 'direcao': direcao, 'natureza': None,
                 'rotulo': 'Receitas' if direcao == ENTRADA else 'Despesas',
                 'previsto': [0] * total, 'realizado': [None] * total, 'qtd': 0,
+                'divergentes': [None] * total, 'diferenca': [None] * total,
             }
         corrente = indice[_mes(self.base.hoje)]
         for linha in linhas.values():
-            linha['realizado'][corrente] = 0
+            for campo in ('realizado', 'divergentes', 'diferenca'):
+                linha[campo][corrente] = 0
         for evento in self.da_fase(REALIZADO, PROJETADO):
             i = indice.get(_mes(evento['data']))
             if i is None:
@@ -685,11 +733,17 @@ class Visao:
                     'nivel': 1, 'direcao': evento['direcao'], 'natureza': evento['natureza'],
                     'rotulo': evento['natureza'], 'previsto': [0] * total,
                     'realizado': [None] * total, 'qtd': 0,
+                    'divergentes': [None] * total, 'diferenca': [None] * total,
                 }
-                filho['realizado'][corrente] = 0
+                for nome in ('realizado', 'divergentes', 'diferenca'):
+                    filho[nome][corrente] = 0
+            divergencia = evento['divergencia'] if campo == 'realizado' else None
             for linha in (linhas[(evento['direcao'],)], filho):
                 linha[campo][i] += evento['valor']
                 linha['qtd'] += 1
+                if divergencia:
+                    linha['divergentes'][i] += 1
+                    linha['diferenca'][i] += divergencia['diferenca']
         entradas = linhas[(ENTRADA,)]['previsto']
         saidas = linhas[(SAIDA,)]['previsto']
         saldo = self.saldo_inicial
@@ -738,6 +792,7 @@ class Visao:
             'interno': lambda e: e['interno'],
             'presumido': lambda e: e['presumido'],
             'transitoria': lambda e: e['transitoria'],
+            'divergente': lambda e: bool(e['divergencia']),
         }
         resultado = [
             e for e in self.eventos
@@ -772,6 +827,10 @@ class Visao:
             {'codigo': 'baixa_futura', 'grupo': 'Compromissos', 'fase': BAIXA_FUTURA, **total(self.da_fase(BAIXA_FUTURA)),
              'titulo': 'Baixas registradas com data futura',
              'texto': 'O MV já mostra estes títulos como pagos, em data depois de hoje. Não entram no realizado nem na projeção: confira se o pagamento vai mesmo acontecer.'},
+            {'codigo': 'divergente', 'grupo': 'Compromissos', 'fase': REALIZADO, 'tipo': 'divergente',
+             **total([e for e in self.da_fase(REALIZADO) if e['divergencia']]),
+             'titulo': 'Pagos diferente da provisão',
+             'texto': 'Pagamentos do mês com valor diferente da parcela (juros, multa, desconto ou parcial), em data diferente do vencimento, ou de títulos lançados no MV no próprio dia do pagamento, que não estavam provisionados.'},
             {'codigo': 'previsao_compra', 'grupo': 'Compromissos', **total(previsoes),
              'titulo': 'Previsões de ordem de compra',
              'texto': 'Provisões de materiais ainda sem nota. Não são somadas, como na tela Operação, para não contar duas vezes com a nota da mesma compra.'},

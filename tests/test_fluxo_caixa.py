@@ -346,3 +346,47 @@ def test_visao_mensal_sem_saldo_e_primeiro_mes_negativo():
     negativo = fc.Visao(_base(eventos, [_conta(10000)]), horizonte=(fim - HOJE).days).mensal()
     assert negativo['saldo_final'] == [10000, -20000]
     assert negativo['totais']['primeiro_negativo'] == '2027-01'
+
+
+@pytest.mark.parametrize(('campos', 'data', 'valor', 'esperado'), [
+    # Pago no vencimento pelo valor da parcela: igual à provisão.
+    ({'valor_parcela': Decimal('100'), 'vencimento': date(2026, 12, 10)}, date(2026, 12, 10), 10000, None),
+    # Vencimento no sábado, pago na segunda-feira: igual à provisão.
+    ({'valor_parcela': Decimal('100'), 'vencimento': date(2026, 12, 12)}, date(2026, 12, 14), 10000, None),
+    ({'valor_parcela': Decimal('100'), 'vencimento': date(2026, 12, 10), 'acrescimo': Decimal('2.5')},
+     date(2026, 12, 10), 10250, {'tipos': ['valor'], 'diferenca': 250, 'dias': 0, 'acrescimo': 250}),
+    ({'valor_parcela': Decimal('100'), 'vencimento': date(2026, 12, 10)},
+     date(2026, 12, 15), 10000, {'tipos': ['data'], 'diferenca': 0, 'dias': 5}),
+    ({'valor_parcela': Decimal('100'), 'vencimento': date(2026, 12, 10), 'desconto': Decimal('10')},
+     date(2026, 12, 8), 9000, {'tipos': ['valor', 'data'], 'diferenca': -1000, 'dias': -2, 'desconto': 1000}),
+    # Título lançado no dia do pagamento: nunca esteve na provisão.
+    ({'valor_parcela': Decimal('80'), 'vencimento': date(2026, 12, 20), 'lancamento': date(2026, 12, 11)},
+     date(2026, 12, 11), 8000, {'tipos': ['sem_provisao'], 'diferenca': 8000, 'dias': 0}),
+    # Sem os dados da parcela, não há com o que comparar.
+    ({}, date(2026, 12, 11), 8000, None),
+])
+def test_divergencia_da_provisao(campos, data, valor, esperado):
+    resultado = fc.divergencia_da_provisao(campos, data, valor)
+    if esperado is None:
+        assert resultado is None
+    else:
+        assert {k: resultado[k] for k in esperado} == esperado
+
+
+def test_visao_mensal_conta_pagamentos_diferentes_da_provisao():
+    eventos = fc.eventos_de_pagamento([
+        _pagamento('100', date(2026, 12, 10), valor_parcela=Decimal('100')),
+        _pagamento('105', date(2026, 12, 10), valor_parcela=Decimal('100'), acrescimo=Decimal('5')),
+        _pagamento('40', date(2026, 12, 11), valor_parcela=Decimal('40'), lancamento=date(2026, 12, 11)),
+    ])
+    eventos += fc.eventos_em_aberto([_titulo('300', date(2027, 1, 5))], HOJE)
+    fim = fc.fim_dos_meses(HOJE, 2)
+    visao = fc.Visao(_base(eventos, [_conta(100000)]), horizonte=(fim - HOJE).days)
+    linhas = {linha['id']: linha for linha in visao.mensal()['linhas']}
+
+    assert linhas['saida']['divergentes'] == [2, None]
+    assert linhas['saida']['diferenca'] == [500 + 4000, None]
+    assert linhas['entrada']['divergentes'] == [0, None]
+    assert [e['valor'] for e in visao.lancamentos(tipo='divergente')] == [10500, 4000]
+    pendencia = next(p for p in visao.pendencias() if p['codigo'] == 'divergente')
+    assert (pendencia['qtd'], pendencia['valor'], pendencia['tipo']) == (2, 14500, 'divergente')
