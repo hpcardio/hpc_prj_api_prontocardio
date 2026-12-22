@@ -271,7 +271,9 @@ def montar_base(oracle, postgres, agora: datetime) -> regras.Base:
         empresas={int(e['codigo']): e['nome'] for e in empresas},
         eventos=eventos,
         estimativas=regras.estimar_recorrencia(
-            series, eventos, hoje, date.fromordinal(hoje.toordinal() + HORIZONTE_MAXIMO)
+            series, eventos, hoje,
+            max(date.fromordinal(hoje.toordinal() + HORIZONTE_MAXIMO),
+                regras.fim_dos_meses(hoje, regras.MESES_VISAO_MENSAL)),
         ),
         contas=contas,
         series=series,
@@ -344,9 +346,15 @@ def visao_da_tela(
     agrupar: Literal['dia', 'semana', 'mes'] = 'semana',
     estimativas: bool = False,
     contas_fora: Annotated[str, Query(max_length=500)] = '',
+    meses: Annotated[int | None, Query(ge=1, le=regras.MESES_VISAO_MENSAL)] = None,
 ) -> regras.Visao:
+    """``meses`` (layout anual) substitui o horizonte em dias: vai até o fim do
+    último mês pedido, para lançamentos e pendências seguirem a visão mensal."""
+    base = obter_base(oracle, postgres)
+    if meses is not None:
+        horizonte = str((regras.fim_dos_meses(base.hoje, meses) - base.hoje).days)
     return regras.Visao(
-        obter_base(oracle, postgres),
+        base,
         empresa=empresa,
         horizonte=int(horizonte),
         agrupar=agrupar,
@@ -378,6 +386,28 @@ def resumo(visao: VisaoDaTela):
         'contas': visao.contas,
         'pendencias': visao.pendencias(),
         'origem_recorrencia': visao.origem_recorrencia(),
+    }
+
+
+@router.get('/mensal')
+def mensal(
+    visao: VisaoDaTela,
+    meses: Annotated[int, Query(ge=1, le=regras.MESES_VISAO_MENSAL)],
+):
+    """Previsto × realizado por mês e natureza (layout anual do Fluxo de caixa)."""
+    indicadores = visao.indicadores()
+    return {
+        'referencia': visao.base.hoje,
+        'capturado_em': visao.base.capturado_em,
+        **visao.mensal(),
+        'saldo_parcial': indicadores['saldo_parcial'],
+        'contas_com_saldo': sum(1 for c in visao.contas if c['incluida']),
+        'contas': len(visao.contas),
+        'abertos_qtd': indicadores['abertos_qtd'],
+        'abertos_valor': indicadores['abertos_valor'],
+        'series_recorrentes': indicadores['series_recorrentes'],
+        'origem_recorrencia': visao.origem_recorrencia(),
+        'meses_pedidos': meses,
     }
 
 
