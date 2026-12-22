@@ -19,6 +19,7 @@ from app_prontocardio.models import (
 )
 from app_prontocardio.routers.app_glosas import (
     REGISTRO_GLOSA_PAYLOAD_EXCLUDE,
+    ExclusaoTratativasLote,
     _aplicar_filtros_conta_atendimento,
     _executar_conta_atendimento_sem_duplicidade,
     _expandir_honorarios_medicos,
@@ -30,6 +31,7 @@ from app_prontocardio.routers.app_glosas import (
     consultar_glosas_registradas,
     deletar_glosa,
     editar_glosa,
+    excluir_tratativas_em_lote,
     gerar_pdf_recurso_triagem,
     registrar_glosa,
     registrar_recebimento_glosa,
@@ -620,6 +622,86 @@ def test_desfazer_tratativa_independente_com_recebimento_e_bloqueado(
 
     assert registro.sn_ativo == 'true'
     assert registro.status_tratativa == 'recurso'
+
+
+def _tratativa(session, usuario_teste, conta, sn_glosado='true'):
+    return registrar_glosa(
+        RegistroGlosaCreate(
+            **registro_glosa_payload(
+                conta=conta,
+                sn_glosado=sn_glosado,
+                processo_recurso='P-1' if sn_glosado == 'true' else None,
+            )
+        ),
+        usuario_teste,
+        session,
+    )
+
+
+def test_excluir_todos_os_recursos_do_atendimento(session, usuario_teste):
+    recursos = [
+        _tratativa(session, usuario_teste, conta) for conta in (501, 502)
+    ]
+    acato = _tratativa(session, usuario_teste, 503, sn_glosado='not')
+
+    resposta = excluir_tratativas_em_lote(
+        ExclusaoTratativasLote(
+            ids=[r.id for r in recursos] + [recursos[0].id], tipo='recurso'
+        ),
+        usuario_teste,
+        session,
+    )
+
+    assert resposta == {'tipo': 'recurso', 'excluidos': 2}
+    for registro in [*recursos, acato]:
+        session.refresh(registro)
+    # Mesma regra da exclusão individual: o item volta a pendente.
+    assert {r.status_tratativa for r in recursos} == {'pendente'}
+    assert {r.sn_ativo for r in recursos} == {'true'}
+    assert acato.status_tratativa == 'acato'
+
+
+def test_excluir_em_lote_recusa_outro_tipo_e_nao_altera_nada(
+    session, usuario_teste
+):
+    recurso = _tratativa(session, usuario_teste, 601)
+    acato = _tratativa(session, usuario_teste, 602, sn_glosado='not')
+
+    with pytest.raises(HTTPException) as erro:
+        excluir_tratativas_em_lote(
+            ExclusaoTratativasLote(ids=[recurso.id, acato.id], tipo='recurso'),
+            usuario_teste,
+            session,
+        )
+    assert erro.value.status_code == HTTPStatus.CONFLICT
+    with pytest.raises(HTTPException) as erro:
+        excluir_tratativas_em_lote(
+            ExclusaoTratativasLote(ids=[recurso.id, 999999], tipo='recurso'),
+            usuario_teste,
+            session,
+        )
+    assert erro.value.status_code == HTTPStatus.NOT_FOUND
+    session.refresh(recurso)
+    assert recurso.status_tratativa == 'recurso'
+
+
+def test_excluir_em_lote_e_tudo_ou_nada(session, usuario_teste):
+    livre = _tratativa(session, usuario_teste, 701)
+    recebido = _tratativa(session, usuario_teste, 702)
+    recebido.valor_recebido = Decimal('10.00')
+    session.commit()
+
+    with pytest.raises(HTTPException, match='recebimento registrado'):
+        excluir_tratativas_em_lote(
+            ExclusaoTratativasLote(
+                ids=[livre.id, recebido.id], tipo='recurso'
+            ),
+            usuario_teste,
+            session,
+        )
+    session.rollback()
+    session.refresh(livre)
+    assert livre.status_tratativa == 'recurso'
 
 
 def test_filtra_glosas_de_convenio_desabilitado(session):
