@@ -115,6 +115,33 @@ def test_filtros_usam_a_base_guardada(fontes):
     assert fontes['leituras'] == leituras
 
 
+def test_mensal(fontes):
+    cliente = _cliente()
+    dados = cliente.get(f'{URL}/mensal', params={'meses': 2}).json()
+    assert len(dados['meses']) == 2
+    assert dados['meses'][0]['corrente'] is True
+    assert dados['totais']['saldo_inicial'] == 50000
+    linhas = {linha['id']: linha for linha in dados['linhas']}
+    assert sum(linhas['saida']['previsto']) == 10000
+    assert (dados['abertos_valor'], dados['contas_com_saldo'], dados['contas']) == (5000, 1, 2)
+    assert dados['saldo_parcial'] is True
+    assert cliente.get(f'{URL}/mensal', params={'meses': 13}).status_code == 422
+    assert cliente.get(f'{URL}/mensal', params={'meses': 12, 'estimativas': True}).status_code == 200
+    assert cliente.get(f'{URL}/mensal').status_code == 422
+
+
+def test_meses_define_o_horizonte_dos_lancamentos(fontes):
+    longe = _titulo(9, '30', rota.regras.fim_dos_meses(HOJE, 6))
+    fontes['abertos'] = [*fontes['abertos'], longe]
+    cliente = _cliente()
+    ids = lambda params: [i['id'] for i in cliente.get(f'{URL}/lancamentos', params=params).json()['itens']]  # noqa: E731
+    assert 'CP-9' not in ids({})
+    assert 'CP-9' not in ids({'meses': 5})
+    assert 'CP-9' in ids({'meses': 6})
+    mensal = cliente.get(f'{URL}/mensal', params={'meses': 6}).json()
+    assert sum(mensal['linhas'][2]['previsto']) == 13000
+
+
 def test_matriz_abre_por_nivel(fontes):
     caminhos = [['saida'], ['saida', 'Operação'], ['saida', 'Operação', '1', 'FORNECEDOR 1']]
     nos = _cliente().get(f'{URL}/matriz', params={'caminhos': json.dumps(caminhos)}).json()['nos']
@@ -143,7 +170,7 @@ def test_detalhe(fontes):
     assert cliente.get(f'{URL}/lancamentos/CP-999').status_code == 404
 
 
-@pytest.mark.parametrize('sufixo', ['', '/matriz?caminhos=[["saida"]]', '/lancamentos', '/lancamentos/CP-1'])
+@pytest.mark.parametrize('sufixo', ['', '/mensal?meses=3', '/matriz?caminhos=[["saida"]]', '/lancamentos', '/lancamentos/CP-1'])
 def test_sem_permissao_todas_as_rotas_negam(fontes, sufixo):
     assert _cliente(telas=('contas_pagar_gestao',)).get(URL + sufixo).status_code == 403
     assert fontes['leituras'] == 0

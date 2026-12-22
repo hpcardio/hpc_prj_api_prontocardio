@@ -49,6 +49,11 @@ MESES_HISTORICO = 12
 MESES_RECENTES = 4
 MINIMO_MESES_RECENTES = 3
 MESES_ROTULO = ('jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez')
+MESES_NOME = (
+    'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
+    'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro',
+)
+MESES_VISAO_MENSAL = 12
 
 
 def centavos(valor) -> int:
@@ -265,6 +270,12 @@ def somar_meses(data: date, meses: int) -> date:
     """Primeiro dia do mês ``meses`` depois (ou antes) do mês de ``data``."""
     total = data.year * 12 + data.month - 1 + meses
     return date(total // 12, total % 12 + 1, 1)
+
+
+def fim_dos_meses(hoje: date, meses: int) -> date:
+    """Último dia do ``meses``-ésimo mês, contando o mês de ``hoje``."""
+    proximo = somar_meses(hoje, meses)
+    return proximo - timedelta(days=1)
 
 
 def _chave(evento) -> tuple:
@@ -634,6 +645,86 @@ class Visao:
             'raizes': [raizes[ENTRADA], raizes[SAIDA]],
             'liquido': [*liquido, sum(liquido[1:])],
             'saldo': [*saldos, saldos[-1]],
+        }
+
+    def mensal(self) -> dict:
+        """Previsto × realizado por mês, do mês de hoje até ``self.fim``.
+
+        Previsto é o que falta acontecer (parcelas, remessas e, se pedidas,
+        estimativas); no mês de hoje, de amanhã até o fim do mês. Realizado é
+        o registrado no MV do dia 1º até hoje, e só existe no mês de hoje. O
+        saldo parte do extrato, que já contém o realizado: só o previsto soma.
+        """
+        meses = []
+        mes = self.base.hoje.replace(day=1)
+        while mes <= self.fim:
+            meses.append(mes)
+            mes = somar_meses(mes, 1)
+        indice = {_mes(m): i for i, m in enumerate(meses)}
+        total = len(meses)
+        linhas: dict[tuple, dict] = {}
+        for direcao in (ENTRADA, SAIDA):
+            linhas[(direcao,)] = {
+                'id': direcao, 'pai': None, 'nivel': 0, 'direcao': direcao, 'natureza': None,
+                'rotulo': 'Receitas' if direcao == ENTRADA else 'Despesas',
+                'previsto': [0] * total, 'realizado': [None] * total, 'qtd': 0,
+            }
+        corrente = indice[_mes(self.base.hoje)]
+        for linha in linhas.values():
+            linha['realizado'][corrente] = 0
+        for evento in self.da_fase(REALIZADO, PROJETADO):
+            i = indice.get(_mes(evento['data']))
+            if i is None:
+                continue
+            campo = 'realizado' if evento['fase'] == REALIZADO else 'previsto'
+            chave = (evento['direcao'], evento['natureza'])
+            filho = linhas.get(chave)
+            if filho is None:
+                filho = linhas[chave] = {
+                    'id': f'{evento["direcao"]}|{evento["natureza"]}', 'pai': evento['direcao'],
+                    'nivel': 1, 'direcao': evento['direcao'], 'natureza': evento['natureza'],
+                    'rotulo': evento['natureza'], 'previsto': [0] * total,
+                    'realizado': [None] * total, 'qtd': 0,
+                }
+                filho['realizado'][corrente] = 0
+            for linha in (linhas[(evento['direcao'],)], filho):
+                linha[campo][i] += evento['valor']
+                linha['qtd'] += 1
+        entradas = linhas[(ENTRADA,)]['previsto']
+        saidas = linhas[(SAIDA,)]['previsto']
+        saldo = self.saldo_inicial
+        iniciais, finais = [], []
+        for entrada, saida in zip(entradas, saidas, strict=True):
+            iniciais.append(saldo)
+            saldo = None if saldo is None else saldo + entrada - saida
+            finais.append(saldo)
+        primeiro_negativo = next(
+            (m for m, f in zip(meses, finais, strict=True) if f is not None and f < 0), None
+        )
+
+        def ordem(linha):
+            natureza = linha['natureza']
+            return (linha['direcao'] != ENTRADA, natureza is not None,
+                    NATUREZAS.index(natureza) if natureza in NATUREZAS else len(NATUREZAS))
+
+        return {
+            'meses': [
+                {'chave': f'{m:%Y-%m}', 'rotulo': f'{MESES_NOME[m.month - 1]} {m.year}',
+                 'curto': f'{MESES_ROTULO[m.month - 1]}/{m:%y}', 'corrente': i == corrente}
+                for i, m in enumerate(meses)
+            ],
+            'linhas': sorted(linhas.values(), key=ordem),
+            'saldo_inicial': iniciais,
+            'liquido': [e - s for e, s in zip(entradas, saidas, strict=True)],
+            'saldo_final': finais,
+            'totais': {
+                'entradas': sum(entradas),
+                'saidas': sum(saidas),
+                'saldo_inicial': iniciais[0],
+                'saldo_final': finais[-1],
+                'menor_saldo': min(finais) if finais[0] is not None else None,
+                'primeiro_negativo': f'{primeiro_negativo:%Y-%m}' if primeiro_negativo else None,
+            },
         }
 
     def lancamentos(self, *, fase=None, tipo=None, natureza=None, busca=None, origem=None) -> list[dict]:

@@ -288,3 +288,61 @@ def test_origem_nao_marca_entrada_nem_estimativa():
     fc.marcar_origem(entrada, lambda e: chamadas.append(e) or _marca())
     assert chamadas == []
     assert entrada[0]['origem_recorrencia'] is None
+
+
+def test_fim_dos_meses():
+    assert fc.fim_dos_meses(HOJE, 1) == date(2026, 12, 31)
+    assert fc.fim_dos_meses(HOJE, 3) == date(2027, 2, 28)
+    assert fc.fim_dos_meses(HOJE, 12) == date(2027, 11, 30)
+
+
+def test_visao_mensal_separa_previsto_e_realizado_e_encadeia_o_saldo():
+    eventos = [
+        *fc.eventos_de_pagamento([_pagamento('999', date(2026, 12, 10))]),
+        *fc.eventos_em_aberto([
+            _titulo('300', date(2026, 12, 20)),
+            _titulo('200', date(2027, 1, 5), classificacao='ACORDO'),
+            _titulo('50', date(2026, 12, 1)),  # vencido: fora do previsto
+            _titulo('70', date(2027, 3, 1)),  # depois do último mês pedido
+        ], HOJE),
+    ]
+    a_receber = fc.eventos_a_receber(
+        [{'cd_remessa': 7, 'situacao_fluxo': 'pendente', 'dt_prevista_pgto': date(2027, 1, 20),
+          'convenio': 'CONVENIO X', 'nfse': {}, 'protocolo': {}}],
+        {7: 1}, HOJE, lambda _item: Decimal('400'), set(),
+    )
+    fim = fc.fim_dos_meses(HOJE, 2)
+    visao = fc.Visao(_base([*eventos, *a_receber], [_conta(100000)]),
+                     horizonte=(fim - HOJE).days, agrupar='mes')
+    mensal = visao.mensal()
+
+    assert [m['chave'] for m in mensal['meses']] == ['2026-12', '2027-01']
+    assert [m['corrente'] for m in mensal['meses']] == [True, False]
+    linhas = {linha['id']: linha for linha in mensal['linhas']}
+    assert list(linhas)[:2] == ['entrada', 'entrada|Convênios']
+    assert linhas['saida']['previsto'] == [30000, 20000]
+    # Realizado só no mês de hoje; nos meses seguintes não há informação.
+    assert linhas['saida']['realizado'] == [99900, None]
+    assert linhas['saida|Acordos']['previsto'] == [0, 20000]
+    assert linhas['entrada|Convênios']['previsto'] == [0, 40000]
+    # O extrato já contém o realizado: só o previsto muda o saldo.
+    assert mensal['saldo_inicial'] == [100000, 70000]
+    assert mensal['saldo_final'] == [70000, 90000]
+    assert mensal['liquido'] == [-30000, 20000]
+    assert mensal['totais'] == {
+        'entradas': 40000, 'saidas': 50000, 'saldo_inicial': 100000,
+        'saldo_final': 90000, 'menor_saldo': 70000, 'primeiro_negativo': None,
+    }
+
+
+def test_visao_mensal_sem_saldo_e_primeiro_mes_negativo():
+    eventos = fc.eventos_em_aberto([_titulo('300', date(2027, 1, 20))], HOJE)
+    fim = fc.fim_dos_meses(HOJE, 2)
+
+    sem_saldo = fc.Visao(_base(eventos, [_conta(None)]), horizonte=(fim - HOJE).days).mensal()
+    assert sem_saldo['saldo_final'] == [None, None]
+    assert sem_saldo['totais']['menor_saldo'] is None
+
+    negativo = fc.Visao(_base(eventos, [_conta(10000)]), horizonte=(fim - HOJE).days).mensal()
+    assert negativo['saldo_final'] == [10000, -20000]
+    assert negativo['totais']['primeiro_negativo'] == '2027-01'
