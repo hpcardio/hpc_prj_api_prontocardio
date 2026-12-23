@@ -10,8 +10,11 @@ o devido (títulos que vencem), o decidido e o realizado (baixas do MV).
 - Decisões: PostgreSQL oficial, só acréscimos. Desfazer ou trocar a data
   cancela a decisão anterior (com quem e quando) e nunca apaga a linha.
 - Essencialidade: o nível de criticidade do fornecedor (Operação).
-- Tipo: Acordo (regra do financeiro v2 ou acordo legado do MV), Recorrente
-  (versão de recorrentes ativa ou, sem ativa, a última carregada) ou Normal.
+- Tipo: Acordo quando o título tem classificação ACORDO no MV e o
+  vencimento já foi alterado (qualquer prorrogação em HISTORICO_PRORROGACAO);
+  senão Recorrente (versão de recorrentes ativa ou, sem ativa, a última
+  carregada) ou Normal. Regra só desta tela (decisão do financeiro, 23/12);
+  as outras telas seguem a regra do financeiro v2.
 - Histórico de vencimento por título: alterações registradas pelo Receita
   Certa (Postgres oficial, só acréscimos) e prorrogações do MV
   (HISTORICO_PRORROGACAO). A alteração do vencimento no MV ainda não grava:
@@ -290,6 +293,23 @@ def _ler_marcas(session) -> recorrencia_svc.Marcas:
 marcas_recorrentes = _CacheRecorrentes()
 
 
+CLASSIFICACAO_ACORDO = 'ACORDO'
+
+
+def eh_acordo(row) -> bool:
+    """Acordo nas Decisões: classificação ACORDO e vencimento alterado.
+
+    Só a classificação exatamente ACORDO conta (CORRENTE EM ACORDO não), e a
+    observação do título não entra. Alteração de vencimento = qualquer
+    prorrogação do título no MV, vencido ou não na época.
+    """
+    classificacao = financeiro_v2.normalizar(row.get('classificacao')).strip()
+    return (
+        classificacao == CLASSIFICACAO_ACORDO
+        and row.get('data_alteracao_vencimento') is not None
+    )
+
+
 def _tipo(row, marcas, acordo: bool) -> tuple[str, bool]:
     marca = recorrencia_svc.marca_do_titulo(
         marcas,
@@ -336,10 +356,7 @@ def montar_titulos(linhas, pagamentos_manuais, tratamentos, marcas, hoje):
         saldo = ZERO if quitado else max(valor - honrado, ZERO)
         vencimento = _normalizar_data(row.get('data_vencimento'))
         original = _normalizar_data(row.get('vencimento_original'))
-        acordo_v2, _, _ = financeiro_v2.identificar_acordo(
-            row.get('classificacao'), row.get('observacao')
-        )
-        tipo, recorrente = _tipo(row, marcas, acordo_v2 or bool(original))
+        tipo, recorrente = _tipo(row, marcas, eh_acordo(row))
         pagos = {}
         for pagamento in _pagamentos_mv(row.get('pagamentos_mv')):
             if not pagamento['data']:
