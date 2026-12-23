@@ -16,6 +16,7 @@ TELAS_SISTEMA = (
     'contas_pagar_operacao',
     'contas_pagar_acompanhamento',
     'contas_pagar_gestao',
+    'contas_pagar_decisoes_direcao',
     'contas_pagar_nfse_setor',
     'contas_pagar_nfse_regras',
     'fluxo_caixa',
@@ -54,6 +55,8 @@ TELAS_RESTRITAS = {
     'central_atendimento',
     'contas_receber_fluxo',
     'fluxo_caixa',
+    # Decidir pagamentos: só a direção financeira.
+    'contas_pagar_decisoes_direcao',
 }
 TELAS_PADRAO = tuple(
     tela for tela in TELAS_SISTEMA if tela not in TELAS_RESTRITAS
