@@ -3,7 +3,7 @@
 
 import re
 import sqlite3
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from unittest.mock import Mock
 
@@ -11,6 +11,11 @@ import pytest
 
 from app_prontocardio.routers import contas_pagar
 from app_prontocardio.services import financeiro_v2
+from tests.routers.test_contas_pagar import (
+    FakeSession,
+    respostas_em_partes,
+    titulo_mv,
+)
 
 HOJE = date(2026, 12, 17)
 BASE = {
@@ -335,36 +340,41 @@ def test_fornecedor_sem_campos_v2_continua_valido(monkeypatch):
     assert item['titulos_acordos_v2'] == 0
 
 
-def test_consulta_de_fornecedores_calcula_os_grupos_v2():
-    sql = contas_pagar.ORACLE_FORNECEDORES_QUERY.text
-    # A observação vem de CON_PAG pela chave (a view usa DS_OBSERVACAO),
-    # não agregada em todas as linhas da view; quitadas não passam pelas
-    # regras.
-    assert 'MAX(v.observacao)' not in sql
-    assert (
-        'LEFT JOIN dbamv.CON_PAG obs ON obs.cd_con_pag = p.codigo_contas_pagar'
-        in sql
-    )
-    assert (
-        financeiro_v2.colunas_sql(
-            'p.classificacao',
-            'obs.ds_observacao',
-            ignorar="p.tipo_quitacao = 'quitado'",
-        )
-        in sql
-    )
-    assert financeiro_v2.ACORDO_V2_SQL in sql
-    assert financeiro_v2.CONFLITO_V2_SQL in sql
-    for campo in (
-        *financeiro_v2.CAMPOS_FORNECEDOR,
-        *financeiro_v2.CONTAGENS_FORNECEDOR,
-    ):
-        assert f'AS {campo}' in sql
-    # Data do hospital, não a do servidor do MV.
-    assert (
-        'data_vencimento < :hoje THEN saldo ELSE 0 END) AS valor_vencidos_sem_acordo_v2'
-        in sql
-    )
+def test_fornecedores_em_partes_somam_os_grupos_v2(monkeypatch):
+    monkeypatch.setattr(contas_pagar, '_hoje_hospital', lambda: HOJE)
+    vencido = HOJE - timedelta(days=5)
+    a_vencer = HOJE + timedelta(days=5)
+    titulos = [
+        titulo_mv(1, 11, '30', vencido),
+        titulo_mv(1, 12, '50', vencido, classificacao='ACORDO'),
+        titulo_mv(1, 13, '20', a_vencer, observacao='Reparcelamento'),
+        titulo_mv(1, 14, '40', a_vencer),
+        # Quitada: não passa pelas regras, mesmo classificada como acordo.
+        titulo_mv(
+            1,
+            15,
+            '70',
+            vencido,
+            classificacao='ACORDO',
+            tipo_quitacao='quitado',
+            valor_honrado_oracle=Decimal('70'),
+        ),
+    ]
+    item = contas_pagar._consultar_oracle(
+        FakeSession(respostas_em_partes(titulos)), incluir_pagos=True
+    )[0]
+    assert item['valor_vencidos_sem_acordo_v2'] == Decimal('30')
+    assert item['valor_acordos_v2'] == Decimal('70')
+    assert item['valor_acordos_vencidos_v2'] == Decimal('50')
+    assert item['valor_acordos_a_vencer_v2'] == Decimal('20')
+    assert item['valor_acordos_so_observacao_v2'] == Decimal('20')
+    assert item['valor_pendencia_classif_v2'] == Decimal('20')
+    assert item['valor_demais_a_vencer_v2'] == Decimal('40')
+    assert item['titulos_acordos_v2'] == 2
+    assert item['titulos_vencidos_sem_acordo_v2'] == 1
+    assert item['titulos_demais_a_vencer_v2'] == 1
+    assert item['valor_total'] == Decimal('140')
+    assert item['saldo_a_pagar'] == Decimal('140')
 
 
 TEXTOS = [

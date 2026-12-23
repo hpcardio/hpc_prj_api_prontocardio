@@ -125,7 +125,6 @@ def test_fornecedor_antigo_sem_campos_de_acordo_continua_valido():
 
 def test_consultas_identificam_acordo_pelo_historico_e_pelo_parcelamento():
     for consulta in (
-        contas_pagar.ORACLE_FORNECEDORES_QUERY,
         contas_pagar.ORACLE_TITULOS_QUERY,
         contas_pagar.ORACLE_ACORDOS_TODOS_QUERY,
     ):
@@ -138,7 +137,6 @@ def test_consultas_identificam_acordo_pelo_historico_e_pelo_parcelamento():
                 'LEFT JOIN acordos a ON a.cd_itcon_pag = v.codigo_parcela_pk'
                 in sql
             )
-    assert 'AS valor_em_acordo' in contas_pagar.ORACLE_FORNECEDORES_QUERY.text
     assert 'p.vencimento_original,\n       p.data_acordo' in (
         contas_pagar.ORACLE_TITULOS_QUERY.text
     )

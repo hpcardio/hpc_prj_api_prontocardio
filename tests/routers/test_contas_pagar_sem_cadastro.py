@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from app_prontocardio.payables_priority import build_matrix
 from app_prontocardio.routers import contas_pagar as cp
-from tests.routers.test_contas_pagar import FakeSession
+from tests.routers.test_contas_pagar import FakeSession, respostas_em_partes
 
 
 def title(code, name, parcel, reference=None):
@@ -47,30 +47,18 @@ def sample(monkeypatch):
     keys = list(dict.fromkeys(cp._identidade_fornecedor(row) for row in rows))
     titles = cp._consultar_titulos_oracle(FakeSession([rows]), keys)
     groups = cp._agrupar_fornecedores(titles, {})
-    aggregates = []
-    for group in groups:
-        row = next(
-            r
-            for r in rows
-            if cp._identidade_fornecedor(r) == group['codigo_fornecedor']
-        )
-        aggregates.append({
-            **group,
-            'codigo_fornecedor': row['codigo_fornecedor'],
-            'referencia_sem_cadastro': row['referencia_sem_cadastro'],
-        })
-    return rows, keys, titles, groups, aggregates
+    return rows, keys, titles, groups
 
 
 def test_null_names_stay_separate_and_registered_identity_is_unchanged(sample):
-    rows, keys, titles, groups, aggregates = sample
+    rows, keys, titles, groups = sample
     assert len(keys) == len(groups) == 5
     assert keys[0] == 10
     assert groups[1]['saldo_a_pagar'] == Decimal('160')
     assert [t['codigo_parcela'] for t in groups[1]['titulos']] == [2, 3]
     assert groups[0]['sem_cadastro'] is False
     assert groups[1]['sem_cadastro'] is True
-    queried = cp._consultar_oracle(FakeSession([aggregates]))
+    queried = cp._consultar_oracle(FakeSession(respostas_em_partes(rows)))
     assert [g['codigo_fornecedor'] for g in queried] == keys
     assert sum(g['valor_total_vencido'] for g in queried) == Decimal('480')
 
@@ -117,7 +105,7 @@ def test_unregistered_values_are_pending_instead_of_noncritical(sample):
 def test_list_filters_export_totals_and_details(
     sample, monkeypatch, level, criticality, expected
 ):
-    _, _, titles, _, aggregates = sample
+    rows, _, titles, _ = sample
     monkeypatch.setattr(cp, '_pagamentos_manuais', lambda s: {})
     monkeypatch.setattr(cp, '_tratamentos', lambda s: {})
     monkeypatch.setattr(cp, '_historico', lambda s: [])
@@ -134,7 +122,7 @@ def test_list_filters_export_totals_and_details(
     result = cp.listar_contas_pagar(
         None,
         None,
-        FakeSession([aggregates]),
+        FakeSession(respostas_em_partes(rows)),
         exportar=True,
         page=1,
         page_size=20,

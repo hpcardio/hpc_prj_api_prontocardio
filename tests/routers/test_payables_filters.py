@@ -261,7 +261,7 @@ def test_classification_options_put_the_empty_case_first():
 
 
 def test_queries_filter_and_return_the_account_classification():
-    for query in (cp.ORACLE_FORNECEDORES_QUERY, cp.ORACLE_TITULOS_QUERY):
+    for query in (cp.ORACLE_TITULOS_QUERY, cp.ORACLE_TITULOS_TODOS_QUERY):
         sql = str(query)
         assert 'MAX(v.classificacao) AS classificacao' in sql
         assert cp.FILTRO_CLASSIFICACAO_SQL in sql

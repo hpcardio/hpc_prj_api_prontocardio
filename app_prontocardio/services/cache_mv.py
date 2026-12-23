@@ -8,6 +8,11 @@ minutos evita repetir a consulta; ``CP_CACHE_MV_SEGUNDOS=0`` desliga o cache.
 Requisições simultâneas com a mesma chave esperam a primeira em vez de
 consultar o MV ao mesmo tempo. Cada leitura devolve cópias das linhas, para
 quem chama poder alterá-las sem mexer no que está guardado.
+
+``linhas_com_reserva`` guarda também a última leitura boa de cada chave (por
+até ``RESERVA_MAX_SEGUNDOS``): se o MV falhar, devolve essa leitura e anota o
+horário dela em ``reserva_usada``, para a tela avisar que os dados não são
+do momento.
 """
 
 import os
@@ -15,9 +20,17 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
+from contextvars import ContextVar
 
 TTL_PADRAO_SEGUNDOS = 120
 MAX_CHAVES = 32
+RESERVA_MAX_SEGUNDOS = 24 * 3600
+
+# Horário (epoch) da leitura mais antiga servida da reserva na requisição;
+# None quando tudo veio do MV. Quem usa a reserva zera antes de consultar.
+reserva_usada: ContextVar[float | None] = ContextVar(
+    'reserva_mv_usada', default=None
+)
 
 
 def _congelar(valor):
@@ -37,11 +50,14 @@ class CacheCurto:
         ttl_segundos: float,
         max_chaves: int = MAX_CHAVES,
         relogio: Callable[[], float] = time.monotonic,
+        agora: Callable[[], float] = time.time,
     ):
         self.ttl_segundos = ttl_segundos
         self._max_chaves = max_chaves
         self._relogio = relogio
+        self._agora = agora
         self._itens: OrderedDict = OrderedDict()
+        self._reservas: OrderedDict = OrderedDict()
         self._travas: dict = {}
         self._lock = threading.Lock()
 
@@ -84,10 +100,43 @@ class CacheCurto:
                 self._travas.pop(antiga, None)
         return guardadas
 
+    def linhas_com_reserva(
+        self,
+        chave,
+        carregar: Callable[[], Iterable[Mapping]],
+        falhas: tuple[type[BaseException], ...] = (Exception,),
+    ) -> list[dict]:
+        """Como ``linhas``; se ``carregar`` falhar, a última leitura boa."""
+
+        def carregar_e_guardar():
+            lidas = tuple(dict(linha) for linha in carregar())
+            with self._lock:
+                self._reservas[chave] = (self._agora(), lidas)
+                self._reservas.move_to_end(chave)
+                while len(self._reservas) > self._max_chaves:
+                    self._reservas.popitem(last=False)
+            return lidas
+
+        try:
+            return self.linhas(chave, carregar_e_guardar)
+        except falhas:
+            with self._lock:
+                reserva = self._reservas.get(chave)
+            if reserva is None:
+                raise
+            lida_em, lidas = reserva
+            if self._agora() - lida_em > RESERVA_MAX_SEGUNDOS:
+                raise
+            anterior = reserva_usada.get()
+            if anterior is None or lida_em < anterior:
+                reserva_usada.set(lida_em)
+            return [dict(linha) for linha in lidas]
+
     def limpar(self) -> None:
         with self._lock:
             self._itens.clear()
             self._travas.clear()
+            self._reservas.clear()
 
 
 cache_contas_pagar = CacheCurto(
