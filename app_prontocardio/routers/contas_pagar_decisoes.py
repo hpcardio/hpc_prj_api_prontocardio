@@ -162,6 +162,61 @@ def _linhas_mv(oracle) -> list[dict]:
     )
 
 
+# Centro de custo vem do rateio do título (um título pode ter vários).
+SQL_CENTROS_CUSTO = text(
+    """
+    SELECT r.cd_con_pag AS codigo_contas_pagar,
+           r.cd_setor AS codigo,
+           MAX(s.nm_setor) AS nome
+      FROM dbamv.RATCON_PAG r
+      LEFT JOIN dbamv.SETOR s ON s.cd_setor = r.cd_setor
+     WHERE r.cd_con_pag IN :codigos
+       AND r.cd_setor IS NOT NULL
+     GROUP BY r.cd_con_pag, r.cd_setor
+    """
+).bindparams(bindparam('codigos', expanding=True))
+LOTE_CENTROS_CUSTO = 900
+
+
+def _ler_centros_de_custo(oracle, codigos) -> list[dict]:
+    linhas = []
+    for inicio in range(0, len(codigos), LOTE_CENTROS_CUSTO):
+        lote = list(codigos[inicio : inicio + LOTE_CENTROS_CUSTO])
+        linhas.extend(
+            dict(row)
+            for row in oracle.execute(
+                SQL_CENTROS_CUSTO, {'codigos': lote}
+            ).mappings()
+        )
+    return linhas
+
+
+def centros_de_custo(oracle, codigos_contas_pagar) -> dict[int, list[dict]]:
+    """Centros de custo do rateio de cada título (CON_PAG), por código."""
+    codigos = tuple(
+        sorted({
+            int(codigo)
+            for codigo in codigos_contas_pagar
+            if codigo is not None
+        })
+    )
+    if not codigos:
+        return {}
+    linhas = cache_contas_pagar.linhas(
+        ('decisoes-centros-custo', codigos),
+        lambda: _ler_centros_de_custo(oracle, codigos),
+    )
+    por_titulo: dict[int, list[dict]] = {}
+    for row in linhas:
+        por_titulo.setdefault(int(row['codigo_contas_pagar']), []).append({
+            'codigo': int(row['codigo']),
+            'nome': row.get('nome') or f'Setor {row["codigo"]}',
+        })
+    for centros in por_titulo.values():
+        centros.sort(key=lambda centro: (centro['nome'], centro['codigo']))
+    return por_titulo
+
+
 class _CacheRecorrentes:
     """Marcas de recorrentes: versão ativa ou, sem ativa, a última carregada.
 
@@ -222,6 +277,13 @@ def _tipo(row, marcas, acordo: bool) -> tuple[str, bool]:
     return ('recorrente' if recorrente else 'normal'), recorrente
 
 
+def _codigo_opcional(valor):
+    try:
+        return int(valor) if valor is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def montar_titulos(linhas, pagamentos_manuais, tratamentos, marcas, hoje):
     """Títulos do MV com saldo, pagamentos por data, tipo e essencialidade."""
     titulos = []
@@ -269,6 +331,10 @@ def montar_titulos(linhas, pagamentos_manuais, tratamentos, marcas, hoje):
             'numero_documento': row.get('numero_documento'),
             'numero_parcela': row.get('numero_parcela'),
             'descricao_conta': row.get('descricao_conta'),
+            'codigo_conta_contabil': _codigo_opcional(
+                row.get('codigo_conta_contabil')
+            ),
+            'conta_contabil': row.get('conta_contabil'),
             'empresa': row.get('empresa'),
             'classificacao': row.get('classificacao'),
             'data_vencimento': vencimento,
@@ -544,7 +610,19 @@ def painel(
     calendario, itens, resumo = montar_painel(
         titulos, decisoes, data, inicio, fim, hoje
     )
+    centros_indisponiveis = False
+    try:
+        centros = centros_de_custo(
+            oracle, [item.get('codigo_contas_pagar') for item in itens]
+        )
+    except SQLAlchemyError:
+        # A pauta abre sem o centro de custo; a tela avisa.
+        centros, centros_indisponiveis = {}, True
+    for item in itens:
+        codigo = _codigo_opcional(item.get('codigo_contas_pagar'))
+        item['centros_custo'] = centros.get(codigo, [])
     return {
+        'centros_custo_indisponiveis': centros_indisponiveis,
         'data': data.isoformat(),
         'hoje': hoje.isoformat(),
         'inicio': inicio.isoformat(),
