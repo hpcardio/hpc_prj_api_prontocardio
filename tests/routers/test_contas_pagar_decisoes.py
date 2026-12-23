@@ -38,7 +38,14 @@ def linha(parcela, fornecedor, valor, vencimento, **campos):
 
 LINHAS = [
     # Atrasado, normal, essencialidade 5.
-    linha(1, 10, '100', date(2026, 12, 20)),
+    linha(
+        1,
+        10,
+        '100',
+        date(2026, 12, 20),
+        codigo_conta_contabil=Decimal('4101'),
+        conta_contabil='SERVICOS DE LAVANDERIA',
+    ),
     # Acordo pela classificação do MV, vence hoje.
     linha(2, 20, '50', HOJE, classificacao='ACORDO'),
     # Recorrente pela versão de recorrentes, vence amanhã.
@@ -76,6 +83,13 @@ MARCAS = Marcas(
     },
 )
 TRATAMENTOS = {10: {'nivel_criticidade': 5, 'critico': True}}
+
+
+CENTROS = [
+    {'codigo_contas_pagar': 1001, 'codigo': 7, 'nome': 'UTI ADULTO'},
+    {'codigo_contas_pagar': 1001, 'codigo': 3, 'nome': 'CENTRO CIRURGICO'},
+    {'codigo_contas_pagar': 1002, 'codigo': 9, 'nome': None},
+]
 
 
 def titulos(manuais=None):
@@ -233,6 +247,10 @@ def mv(monkeypatch):
     monkeypatch.setattr(dec, '_tratamentos', lambda s: TRATAMENTOS)
     monkeypatch.setattr(dec, 'garantir_tabela', lambda s: None)
     monkeypatch.setattr(dec.marcas_recorrentes, 'obter', lambda s: MARCAS)
+    monkeypatch.setattr(dec, '_ler_centros_de_custo', lambda o, c: CENTROS)
+    dec.cache_contas_pagar.limpar()
+    yield
+    dec.cache_contas_pagar.limpar()
 
 
 def test_decidir_grava_e_substitui_a_decisao_anterior(mv):
@@ -307,6 +325,59 @@ def test_painel_serializa_e_informa_permissao(mv, monkeypatch):
     assert resposta['totais_periodo']['devido'] == '230.00'
     assert resposta['itens'][0]['decisao']['situacao'] == 'aguardando'
     assert resposta['itens'][0]['data_vencimento'] == '2026-12-20'
+    assert resposta['centros_custo_indisponiveis'] is False
+    por_parcela = {i['codigo_parcela']: i for i in resposta['itens']}
+    assert por_parcela[1]['centros_custo'] == [
+        {'codigo': 3, 'nome': 'CENTRO CIRURGICO'},
+        {'codigo': 7, 'nome': 'UTI ADULTO'},
+    ]
+    assert por_parcela[2]['centros_custo'] == [
+        {'codigo': 9, 'nome': 'Setor 9'}
+    ]
+    assert por_parcela[5]['centros_custo'] == []
+    assert por_parcela[1]['codigo_conta_contabil'] == 4101
+    assert por_parcela[1]['conta_contabil'] == 'SERVICOS DE LAVANDERIA'
+
+
+def test_painel_abre_sem_centro_de_custo_quando_o_mv_falha(mv, monkeypatch):
+    def falha(oracle, codigos):
+        raise dec.SQLAlchemyError('ORA-03113')
+
+    monkeypatch.setattr(dec, '_ler_centros_de_custo', falha)
+    monkeypatch.setattr(dec, '_ler_decisoes', lambda s, i, f, p: [])
+    resposta = dec.painel(
+        usuario(telas=['contas_pagar_operacao']), Sessao(), None
+    )
+    assert resposta['centros_custo_indisponiveis'] is True
+    assert resposta['itens']
+    assert all(item['centros_custo'] == [] for item in resposta['itens'])
+
+
+def test_centros_de_custo_consulta_em_lotes():
+    class Oracle:
+        def __init__(self):
+            self.lotes = []
+
+        def execute(self, sql, params):
+            self.lotes.append(params['codigos'])
+            linhas = [
+                {'codigo_contas_pagar': c, 'codigo': 1, 'nome': 'ADM'}
+                for c in params['codigos']
+            ]
+            return SimpleNamespace(mappings=lambda: linhas)
+
+    oracle = Oracle()
+    codigos = list(range(1, 1902)) + [None, 5]
+    linhas = dec._ler_centros_de_custo(oracle, tuple(range(1, 1902)))
+    assert [len(lote) for lote in oracle.lotes] == [900, 900, 101]
+    assert len(linhas) == 1901
+    dec.cache_contas_pagar.limpar()
+    try:
+        por_titulo = dec.centros_de_custo(Oracle(), codigos)
+    finally:
+        dec.cache_contas_pagar.limpar()
+    assert por_titulo[5] == [{'codigo': 1, 'nome': 'ADM'}]
+    assert dec.centros_de_custo(Oracle(), [None]) == {}
 
 
 def test_periodo_limitado():
