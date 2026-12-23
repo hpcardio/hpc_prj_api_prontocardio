@@ -203,6 +203,30 @@ def test_dia_passado_nao_traz_a_pauta_de_atrasados():
     assert resumo['realizado'] == Decimal('40.00')
 
 
+def test_dia_futuro_traz_so_os_titulos_daquele_dia():
+    decisoes = [decisao(8, 1, date(2026, 12, 24), '100')]
+    _, itens, resumo = dec.montar_painel(
+        titulos(),
+        decisoes,
+        date(2026, 12, 24),
+        date(2026, 12, 21),
+        date(2026, 12, 27),
+        HOJE,
+    )
+    # Vence amanhã (3) e decidido para amanhã (1); atrasados ficam em hoje.
+    assert sorted(i['codigo_parcela'] for i in itens) == [1, 3]
+    assert resumo['em_atraso'] == 0
+    _, itens, _ = dec.montar_painel(
+        titulos(),
+        [],
+        date(2026, 12, 26),
+        date(2026, 12, 21),
+        date(2026, 12, 27),
+        HOJE,
+    )
+    assert itens == []
+
+
 def usuario(perfil='usuario', telas=None, id_=7):
     return SimpleNamespace(
         id=id_, nome='Diretora', perfil=perfil, telas_permitidas=telas
