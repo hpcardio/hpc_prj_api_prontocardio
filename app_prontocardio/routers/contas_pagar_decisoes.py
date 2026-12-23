@@ -1,0 +1,703 @@
+# ruff: noqa: PLR0913, PLR0917
+"""Contas a Pagar · Decisões de pagamento da reunião diária da direção.
+
+A direção financeira marca, título a título, o que deve ser pago em cada dia
+("Pagar"); o operacional vê as decisões na mesma tela e acompanha, dia a dia,
+o devido (títulos que vencem), o decidido e o realizado (baixas do MV).
+
+- Leitura do MV: títulos, pagamentos e acordos lidos em partes
+  (``_ler_titulos_todos``), guardados em cache curto. Nada é gravado no MV.
+- Decisões: PostgreSQL oficial, só acréscimos. Desfazer ou trocar a data
+  cancela a decisão anterior (com quem e quando) e nunca apaga a linha.
+- Essencialidade: o nível de criticidade do fornecedor (Operação).
+- Tipo: Acordo (regra do financeiro v2 ou acordo legado do MV), Recorrente
+  (versão de recorrentes ativa ou, sem ativa, a última carregada) ou Normal.
+"""
+
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from http import HTTPStatus
+from threading import Lock
+from time import monotonic
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import bindparam, text
+from sqlalchemy.exc import SQLAlchemyError
+
+from app_prontocardio.models import Usuario
+from app_prontocardio.payables_priority import classification
+from app_prontocardio.permissions import TELAS_PADRAO
+from app_prontocardio.routers.contas_pagar import (
+    FUSO_HOSPITAL,
+    PROCESSO_PROVISAO_OC,
+    SessionOracle,
+    SessionPostgres,
+    UsuarioAtual,
+    _decimal,
+    _identidade_fornecedor,
+    _ler_titulos_todos,
+    _normalizar_data,
+    _pagamentos_manuais,
+    _pagamentos_mv,
+    _serializar_decimal,
+    _tratamentos,
+)
+from app_prontocardio.services import financeiro_v2
+from app_prontocardio.services import recorrencia as recorrencia_svc
+from app_prontocardio.services.cache_mv import (
+    cache_contas_pagar,
+    chave_da_consulta,
+)
+
+router = APIRouter(
+    prefix='/app_glosas/financeiro/contas-a-pagar/decisoes',
+    tags=['contas-a-pagar-decisoes'],
+)
+
+SCHEMA = 'api_prontocardio'
+TABELA = f'{SCHEMA}.contas_pagar_decisoes_pagamento'
+PERFIS_GESTAO = {'ti', 'administrador'}
+TELA_DIRECAO = 'contas_pagar_decisoes_direcao'
+TELAS_LEITURA = (
+    'contas_pagar_operacao',
+    'contas_pagar_gestao',
+    TELA_DIRECAO,
+)
+DIAS_MAXIMOS = 62
+MAX_PARCELAS = 500
+ZERO = Decimal('0')
+
+DDL = (
+    f"""CREATE TABLE IF NOT EXISTS {TABELA} (
+        id bigserial PRIMARY KEY,
+        codigo_parcela bigint NOT NULL,
+        codigo_fornecedor varchar(200) NOT NULL,
+        nome_fornecedor varchar(300) NOT NULL,
+        data_pagamento date NOT NULL,
+        valor numeric(14, 2) NOT NULL,
+        tipo varchar(20) NOT NULL,
+        nivel_criticidade smallint,
+        observacao varchar(500),
+        decidido_por integer NOT NULL,
+        decidido_por_nome varchar(200) NOT NULL,
+        decidido_em timestamp NOT NULL,
+        cancelado_em timestamp,
+        cancelado_por integer,
+        cancelado_por_nome varchar(200)
+    )""",
+    # Uma decisão ativa por título; as canceladas ficam no histórico.
+    f"""CREATE UNIQUE INDEX IF NOT EXISTS ux_cp_decisoes_parcela_ativa
+        ON {TABELA} (codigo_parcela) WHERE cancelado_em IS NULL""",
+    f"""CREATE INDEX IF NOT EXISTS ix_cp_decisoes_data
+        ON {TABELA} (data_pagamento)""",
+)
+
+
+def garantir_tabela(session) -> None:
+    for ddl in DDL:
+        session.execute(text(ddl))
+
+
+def _telas(usuario: Usuario) -> tuple:
+    telas = usuario.telas_permitidas
+    return TELAS_PADRAO if telas is None else tuple(telas)
+
+
+def pode_decidir(usuario: Usuario) -> bool:
+    return usuario.perfil in PERFIS_GESTAO or TELA_DIRECAO in _telas(usuario)
+
+
+def leitor(usuario: UsuarioAtual) -> Usuario:
+    telas = _telas(usuario)
+    if usuario.perfil in PERFIS_GESTAO or any(
+        t in telas for t in TELAS_LEITURA
+    ):
+        return usuario
+    raise HTTPException(
+        HTTPStatus.FORBIDDEN, 'Sem acesso às decisões de pagamento.'
+    )
+
+
+def direcao(usuario: UsuarioAtual) -> Usuario:
+    if pode_decidir(usuario):
+        return usuario
+    raise HTTPException(
+        HTTPStatus.FORBIDDEN,
+        'Só a direção financeira registra decisões de pagamento.',
+    )
+
+
+Leitor = Annotated[Usuario, Depends(leitor)]
+Direcao = Annotated[Usuario, Depends(direcao)]
+
+
+def _hoje() -> date:
+    return datetime.now(FUSO_HOSPITAL).date()
+
+
+def _agora() -> datetime:
+    return datetime.now(FUSO_HOSPITAL).replace(tzinfo=None)
+
+
+# ---------------------------------------------------------------- MV
+
+FILTROS_MV = {
+    'data_inicio': None,
+    'data_fim': None,
+    'classificacao': None,
+    # Quitados entram: o devido e o realizado de dias passados dependem deles.
+    'incluir_pagos': 1,
+    # Provisões de ordem de compra não são contas a pagar (como na Operação).
+    'excluir_provisoes_oc': 1,
+    'processo_provisao_oc': PROCESSO_PROVISAO_OC,
+}
+
+
+def _linhas_mv(oracle) -> list[dict]:
+    return cache_contas_pagar.linhas(
+        chave_da_consulta('decisoes-titulos', FILTROS_MV),
+        lambda: _ler_titulos_todos(oracle, dict(FILTROS_MV)),
+    )
+
+
+class _CacheRecorrentes:
+    """Marcas de recorrentes: versão ativa ou, sem ativa, a última carregada.
+
+    A tela só exibe o tipo; não liga o recurso de recorrentes.
+    """
+
+    def __init__(self, ttl: float = 300):
+        self._ttl = ttl
+        self._lock = Lock()
+        self._valor = None
+        self._ate = 0.0
+
+    def limpar(self) -> None:
+        with self._lock:
+            self._valor, self._ate = None, 0.0
+
+    def obter(self, session) -> recorrencia_svc.Marcas:
+        with self._lock:
+            if self._valor is not None and self._ate > monotonic():
+                return self._valor
+        valor = _ler_marcas(session)
+        with self._lock:
+            self._valor, self._ate = valor, monotonic() + self._ttl
+        return valor
+
+
+def _ler_marcas(session) -> recorrencia_svc.Marcas:
+    try:
+        versao = session.execute(
+            text(
+                f"""SELECT versao FROM {recorrencia_svc.TABELA_VERSOES}
+                ORDER BY ativa DESC, carregada_em DESC LIMIT 1"""
+            )
+        ).scalar()
+        if versao is None:
+            return recorrencia_svc.Marcas()
+        return recorrencia_svc.ler_marcas_da_versao(session, versao)
+    except SQLAlchemyError:
+        session.rollback()
+        return recorrencia_svc.Marcas()
+
+
+marcas_recorrentes = _CacheRecorrentes()
+
+
+def _tipo(row, marcas, acordo: bool) -> tuple[str, bool]:
+    marca = recorrencia_svc.marca_do_titulo(
+        marcas,
+        row.get('cd_multi_empresa'),
+        row.get('codigo_contas_pagar'),
+        int(row['codigo_fornecedor'])
+        if row.get('codigo_fornecedor') is not None
+        else None,
+    )
+    recorrente = bool(marca['recorrente'])
+    if acordo:
+        return 'acordo', recorrente
+    return ('recorrente' if recorrente else 'normal'), recorrente
+
+
+def montar_titulos(linhas, pagamentos_manuais, tratamentos, marcas, hoje):
+    """Títulos do MV com saldo, pagamentos por data, tipo e essencialidade."""
+    titulos = []
+    for row in linhas:
+        if row.get('codigo_parcela_pk') is None:
+            continue
+        codigo = _identidade_fornecedor(row)
+        parcela = int(row['codigo_parcela_pk'])
+        valor = _decimal(row.get('valor_duplicata'))
+        manual = sum(
+            (
+                item['valor_pago']
+                for item in pagamentos_manuais.get(parcela, [])
+                if item.get('codigo_fornecedor') == codigo
+            ),
+            ZERO,
+        )
+        honrado = min(
+            valor, _decimal(row.get('valor_honrado_oracle')) + manual
+        )
+        quitado = row.get('tipo_quitacao') == 'quitado'
+        saldo = ZERO if quitado else max(valor - honrado, ZERO)
+        vencimento = _normalizar_data(row.get('data_vencimento'))
+        original = _normalizar_data(row.get('vencimento_original'))
+        acordo_v2, _, _ = financeiro_v2.identificar_acordo(
+            row.get('classificacao'), row.get('observacao')
+        )
+        tipo, recorrente = _tipo(row, marcas, acordo_v2 or bool(original))
+        pagos = {}
+        for pagamento in _pagamentos_mv(row.get('pagamentos_mv')):
+            if not pagamento['data']:
+                continue
+            dia = date.fromisoformat(pagamento['data'])
+            pagos[dia] = pagos.get(dia, ZERO) + _decimal(pagamento['valor'])
+        criticidade = classification({
+            **tratamentos.get(codigo, {}),
+            'sem_cadastro': row.get('codigo_fornecedor') is None,
+        })
+        titulos.append({
+            'codigo_parcela': parcela,
+            'codigo_fornecedor': codigo,
+            'nome_fornecedor': row.get('nome_fornecedor')
+            or 'Fornecedor sem nome',
+            'codigo_contas_pagar': row.get('codigo_contas_pagar'),
+            'numero_documento': row.get('numero_documento'),
+            'numero_parcela': row.get('numero_parcela'),
+            'descricao_conta': row.get('descricao_conta'),
+            'empresa': row.get('empresa'),
+            'classificacao': row.get('classificacao'),
+            'data_vencimento': vencimento,
+            'data_vencimento_original': original,
+            'valor': valor,
+            'saldo': saldo,
+            'quitado': quitado,
+            'atrasado': bool(vencimento and vencimento < hoje and saldo > 0),
+            'tipo': tipo,
+            'recorrente': recorrente,
+            'nivel_criticidade': criticidade['nivel_criticidade'],
+            'criticidade_label': criticidade['criticidade_label'],
+            'pagos': pagos,
+        })
+    return titulos
+
+
+# ---------------------------------------------------------------- decisões
+
+
+def _ler_decisoes(session, inicio: date, fim: date, parcelas) -> list[dict]:
+    """Decisões ativas do período e as ativas dos títulos informados."""
+    consulta = text(
+        f"""SELECT id, codigo_parcela, codigo_fornecedor, nome_fornecedor,
+               data_pagamento, valor, tipo, nivel_criticidade, observacao,
+               decidido_por, decidido_por_nome, decidido_em
+          FROM {TABELA}
+         WHERE cancelado_em IS NULL
+           AND (data_pagamento BETWEEN :inicio AND :fim
+                OR codigo_parcela IN :parcelas)
+         ORDER BY data_pagamento, id"""
+    ).bindparams(bindparam('parcelas', expanding=True))
+    linhas = session.execute(
+        consulta,
+        {'inicio': inicio, 'fim': fim, 'parcelas': list(parcelas) or [-1]},
+    ).mappings()
+    return [
+        {
+            **dict(linha),
+            'codigo_parcela': int(linha['codigo_parcela']),
+            'data_pagamento': _normalizar_data(linha['data_pagamento']),
+            'valor': _decimal(linha['valor']),
+        }
+        for linha in linhas
+    ]
+
+
+def situacao_da_decisao(decisao, titulo, hoje) -> tuple[str, Decimal]:
+    """(situação, pago desde a decisão) de uma decisão "Pagar".
+
+    Pago: título sem saldo ou baixas desde o dia da decisão que cobrem o
+    valor decidido. Parcial: houve baixa, mas menor. Não pago: a data
+    decidida passou sem baixa. Aguardando: a data ainda não passou.
+    """
+    desde = decisao['decidido_em']
+    desde = desde.date() if isinstance(desde, datetime) else desde
+    pago = ZERO
+    if titulo is not None:
+        pago = sum(
+            (v for dia, v in titulo['pagos'].items() if dia >= desde), ZERO
+        )
+    if titulo is not None and (
+        titulo['saldo'] <= 0 or pago >= decisao['valor']
+    ):
+        return 'pago', decisao['valor']
+    if pago > 0:
+        return 'parcial', pago
+    if decisao['data_pagamento'] < hoje:
+        return 'nao_pago', ZERO
+    return 'aguardando', ZERO
+
+
+def _dias(inicio: date, fim: date):
+    dia = inicio
+    while dia <= fim:
+        yield dia
+        dia += timedelta(days=1)
+
+
+def montar_painel(
+    titulos, decisoes, data: date, inicio: date, fim: date, hoje
+):
+    por_parcela = {t['codigo_parcela']: t for t in titulos}
+    decisao_da_parcela = {d['codigo_parcela']: d for d in decisoes}
+    for decisao in decisoes:
+        situacao, pago = situacao_da_decisao(
+            decisao, por_parcela.get(decisao['codigo_parcela']), hoje
+        )
+        decisao['situacao'] = situacao
+        decisao['pago'] = pago
+
+    calendario = {
+        dia: {
+            'devido': ZERO,
+            'decidido': ZERO,
+            'decidido_pago': ZERO,
+            'decidido_pendente': ZERO,
+            'realizado': ZERO,
+            'titulos_devidos': 0,
+            'decisoes': 0,
+        }
+        for dia in _dias(inicio, fim)
+    }
+    for titulo in titulos:
+        dia = calendario.get(titulo['data_vencimento'])
+        if dia is not None:
+            dia['devido'] += titulo['valor']
+            dia['titulos_devidos'] += 1
+        for data_pago, valor in titulo['pagos'].items():
+            if data_pago in calendario:
+                calendario[data_pago]['realizado'] += valor
+    for decisao in decisoes:
+        dia = calendario.get(decisao['data_pagamento'])
+        if dia is None:
+            continue
+        dia['decisoes'] += 1
+        dia['decidido'] += decisao['valor']
+        dia['decidido_pago'] += decisao['pago']
+        dia['decidido_pendente'] += max(
+            decisao['valor'] - decisao['pago'], ZERO
+        )
+
+    itens = []
+    for titulo in titulos:
+        decisao = decisao_da_parcela.get(titulo['codigo_parcela'])
+        decidido_no_dia = (
+            decisao is not None and decisao['data_pagamento'] == data
+        )
+        pago_no_dia = titulo['pagos'].get(data, ZERO)
+        if not (
+            decidido_no_dia
+            or titulo['data_vencimento'] == data
+            or pago_no_dia > 0
+            # Do dia de hoje em diante, os atrasados em aberto entram na pauta.
+            or (
+                data >= hoje
+                and titulo['saldo'] > 0
+                and titulo['data_vencimento'] is not None
+                and titulo['data_vencimento'] < data
+            )
+        ):
+            continue
+        itens.append({
+            **titulo,
+            'pago_no_dia': pago_no_dia,
+            'decisao': decisao,
+        })
+    itens.sort(
+        key=lambda t: (
+            -(t['nivel_criticidade'] or 0),
+            t['nome_fornecedor'].casefold(),
+            t['data_vencimento'] or date.max,
+            t['codigo_parcela'],
+        )
+    )
+    decisoes_do_dia = [d for d in decisoes if d['data_pagamento'] == data]
+    resumo = {
+        'devido': calendario[data]['devido']
+        if data in calendario
+        else sum(
+            (t['valor'] for t in titulos if t['data_vencimento'] == data), ZERO
+        ),
+        'em_atraso': sum(
+            (
+                t['saldo']
+                for t in itens
+                if t['data_vencimento'] and t['data_vencimento'] < data
+            ),
+            ZERO,
+        )
+        if data >= hoje
+        else ZERO,
+        'decidido': sum((d['valor'] for d in decisoes_do_dia), ZERO),
+        'decidido_pago': sum((d['pago'] for d in decisoes_do_dia), ZERO),
+        'realizado': sum((t['pago_no_dia'] for t in itens), ZERO),
+        'pago_sem_decisao': sum(
+            (
+                t['pago_no_dia']
+                for t in itens
+                if not (
+                    t['decisao'] and t['decisao']['data_pagamento'] == data
+                )
+            ),
+            ZERO,
+        ),
+        'decisoes': len(decisoes_do_dia),
+    }
+    resumo['decidido_pendente'] = max(
+        resumo['decidido'] - resumo['decidido_pago'], ZERO
+    )
+    return calendario, itens, resumo
+
+
+# ---------------------------------------------------------------- saída
+
+
+def _texto(valor):
+    if isinstance(valor, Decimal):
+        return _serializar_decimal(valor)
+    if isinstance(valor, datetime):
+        return valor.isoformat(timespec='seconds')
+    if isinstance(valor, date):
+        return valor.isoformat()
+    return valor
+
+
+def _serializar_decisao(decisao):
+    if decisao is None:
+        return None
+    return {chave: _texto(valor) for chave, valor in decisao.items()}
+
+
+def _serializar_item(item):
+    return {
+        **{
+            chave: _texto(valor)
+            for chave, valor in item.items()
+            if chave not in {'pagos', 'decisao'}
+        },
+        'decisao': _serializar_decisao(item['decisao']),
+    }
+
+
+def _periodo(data, inicio, fim):
+    if inicio is None or fim is None:
+        # Semana de segunda a domingo do dia escolhido.
+        inicio = data - timedelta(days=data.weekday())
+        fim = inicio + timedelta(days=6)
+    if inicio > fim:
+        raise HTTPException(
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            'A data inicial não pode ser posterior à final.',
+        )
+    if (fim - inicio).days >= DIAS_MAXIMOS:
+        raise HTTPException(
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            f'O calendário aceita até {DIAS_MAXIMOS} dias.',
+        )
+    return inicio, fim
+
+
+@router.get('')
+def painel(
+    usuario: Leitor,
+    session: SessionPostgres,
+    oracle: SessionOracle,
+    data: date | None = None,
+    inicio: date | None = None,
+    fim: date | None = None,
+):
+    hoje = _hoje()
+    data = data or hoje
+    inicio, fim = _periodo(data, inicio, fim)
+    try:
+        linhas = _linhas_mv(oracle)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            'Não foi possível consultar os títulos no MV. Tente novamente.',
+        ) from exc
+    garantir_tabela(session)
+    titulos = montar_titulos(
+        linhas,
+        _pagamentos_manuais(session),
+        _tratamentos(session),
+        marcas_recorrentes.obter(session),
+        hoje,
+    )
+    parcelas_em_aberto = [
+        t['codigo_parcela'] for t in titulos if t['saldo'] > 0
+    ]
+    decisoes = _ler_decisoes(session, inicio, fim, parcelas_em_aberto)
+    calendario, itens, resumo = montar_painel(
+        titulos, decisoes, data, inicio, fim, hoje
+    )
+    return {
+        'data': data.isoformat(),
+        'hoje': hoje.isoformat(),
+        'inicio': inicio.isoformat(),
+        'fim': fim.isoformat(),
+        'pode_decidir': pode_decidir(usuario),
+        'resumo': {chave: _texto(valor) for chave, valor in resumo.items()},
+        'calendario': [
+            {
+                'data': dia.isoformat(),
+                **{chave: _texto(valor) for chave, valor in totais.items()},
+            }
+            for dia, totais in calendario.items()
+        ],
+        'totais_periodo': {
+            chave: _texto(
+                sum((dia[chave] for dia in calendario.values()), ZERO)
+                if isinstance(next(iter(calendario.values()))[chave], Decimal)
+                else sum(dia[chave] for dia in calendario.values())
+            )
+            for chave in next(iter(calendario.values()))
+        },
+        'itens': [_serializar_item(item) for item in itens],
+    }
+
+
+class DecisaoInput(BaseModel):
+    data: date
+    parcelas: list[int] = Field(min_length=1, max_length=MAX_PARCELAS)
+    observacao: str | None = Field(default=None, max_length=500)
+
+
+class CancelamentoInput(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=MAX_PARCELAS)
+
+
+@router.post('')
+def decidir(
+    payload: DecisaoInput,
+    usuario: Direcao,
+    session: SessionPostgres,
+    oracle: SessionOracle,
+):
+    hoje = _hoje()
+    if payload.data < hoje:
+        raise HTTPException(
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            'A decisão de pagar vale para hoje ou para um dia futuro.',
+        )
+    try:
+        linhas = _linhas_mv(oracle)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            'Não foi possível conferir os títulos no MV. Tente novamente.',
+        ) from exc
+    garantir_tabela(session)
+    titulos = {
+        t['codigo_parcela']: t
+        for t in montar_titulos(
+            linhas,
+            _pagamentos_manuais(session),
+            _tratamentos(session),
+            marcas_recorrentes.obter(session),
+            hoje,
+        )
+    }
+    parcelas = list(dict.fromkeys(payload.parcelas))
+    invalidas = [
+        p for p in parcelas if p not in titulos or titulos[p]['saldo'] <= 0
+    ]
+    if invalidas:
+        raise HTTPException(
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            'Títulos sem saldo em aberto no MV: '
+            + ', '.join(str(p) for p in invalidas[:20]),
+        )
+    agora = _agora()
+    observacao = (payload.observacao or '').strip() or None
+    # Nova decisão do mesmo título substitui a anterior (fica no histórico).
+    session.execute(
+        text(
+            f"""UPDATE {TABELA}
+               SET cancelado_em = :agora, cancelado_por = :usuario,
+                   cancelado_por_nome = :nome
+             WHERE cancelado_em IS NULL AND codigo_parcela IN :parcelas"""
+        ).bindparams(bindparam('parcelas', expanding=True)),
+        {
+            'agora': agora,
+            'usuario': usuario.id,
+            'nome': usuario.nome,
+            'parcelas': parcelas,
+        },
+    )
+    for parcela in parcelas:
+        titulo = titulos[parcela]
+        session.execute(
+            text(
+                f"""INSERT INTO {TABELA} (
+                    codigo_parcela, codigo_fornecedor, nome_fornecedor,
+                    data_pagamento, valor, tipo, nivel_criticidade,
+                    observacao, decidido_por, decidido_por_nome, decidido_em
+                ) VALUES (
+                    :parcela, :fornecedor, :nome_fornecedor, :data, :valor,
+                    :tipo, :nivel, :observacao, :usuario, :nome, :agora
+                )"""
+            ),
+            {
+                'parcela': parcela,
+                'fornecedor': str(titulo['codigo_fornecedor']),
+                'nome_fornecedor': titulo['nome_fornecedor'][:300],
+                'data': payload.data,
+                'valor': titulo['saldo'],
+                'tipo': titulo['tipo'],
+                'nivel': titulo['nivel_criticidade'],
+                'observacao': observacao,
+                'usuario': usuario.id,
+                'nome': usuario.nome,
+                'agora': agora,
+            },
+        )
+    session.commit()
+    total = sum((titulos[p]['saldo'] for p in parcelas), ZERO)
+    return {
+        'detail': f'{len(parcelas)} título(s) marcado(s) para pagar em '
+        f'{payload.data.strftime("%d/%m/%Y")}.',
+        'quantidade': len(parcelas),
+        'valor': _serializar_decimal(total),
+    }
+
+
+@router.post('/cancelar')
+def cancelar(
+    payload: CancelamentoInput,
+    usuario: Direcao,
+    session: SessionPostgres,
+):
+    garantir_tabela(session)
+    canceladas = session.execute(
+        text(
+            f"""UPDATE {TABELA}
+               SET cancelado_em = :agora, cancelado_por = :usuario,
+                   cancelado_por_nome = :nome
+             WHERE cancelado_em IS NULL AND id IN :ids"""
+        ).bindparams(bindparam('ids', expanding=True)),
+        {
+            'agora': _agora(),
+            'usuario': usuario.id,
+            'nome': usuario.nome,
+            'ids': list(dict.fromkeys(payload.ids)),
+        },
+    ).rowcount
+    session.commit()
+    return {
+        'detail': f'{canceladas} decisão(ões) desfeita(s).',
+        'quantidade': canceladas,
+    }

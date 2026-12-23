@@ -1,0 +1,316 @@
+# ruff: noqa: PLR2004
+from datetime import date, datetime
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+
+from app_prontocardio.routers import contas_pagar_decisoes as dec
+from app_prontocardio.services.recorrencia import Marcas
+
+HOJE = date(2026, 12, 23)
+
+
+def linha(parcela, fornecedor, valor, vencimento, **campos):
+    return {
+        'codigo_fornecedor': fornecedor,
+        'referencia_sem_cadastro': None,
+        'nome_fornecedor': f'Fornecedor {fornecedor}',
+        'codigo_parcela_pk': parcela,
+        'codigo_contas_pagar': parcela + 1000,
+        'numero_documento': f'NF-{parcela}',
+        'numero_parcela': 1,
+        'descricao_conta': 'Teste',
+        'cd_multi_empresa': 1,
+        'empresa': 'Hospital',
+        'valor_duplicata': Decimal(valor),
+        'data_vencimento': vencimento,
+        'tipo_quitacao': 'comprometido',
+        'classificacao': None,
+        'observacao': None,
+        'valor_honrado_oracle': Decimal('0'),
+        'pagamentos_mv': None,
+        'vencimento_original': None,
+        **campos,
+    }
+
+
+LINHAS = [
+    # Atrasado, normal, essencialidade 5.
+    linha(1, 10, '100', date(2026, 12, 20)),
+    # Acordo pela classificação do MV, vence hoje.
+    linha(2, 20, '50', HOJE, classificacao='ACORDO'),
+    # Recorrente pela versão de recorrentes, vence amanhã.
+    linha(3, 30, '80', date(2026, 12, 24)),
+    # Quitado ontem: devido e realizado de ontem.
+    linha(
+        4,
+        10,
+        '40',
+        date(2026, 12, 22),
+        tipo_quitacao='quitado',
+        valor_honrado_oracle=Decimal('40'),
+        pagamentos_mv='2026-12-22=40.00=28=Débito C/C',
+    ),
+    # Pago em parte hoje no MV (fica com saldo 30).
+    linha(
+        5,
+        20,
+        '60',
+        date(2026, 12, 21),
+        valor_honrado_oracle=Decimal('30'),
+        pagamentos_mv='2026-12-23=30.00=28=Débito C/C',
+    ),
+]
+MARCAS = Marcas(
+    versao='rec-20261218-v1',
+    titulos={
+        (1, 1003): {
+            'fornecedor': 30,
+            'grupo': 'G1',
+            'recorrente': 1,
+            'cenario_47': 1,
+            'motivo': 'Mensal',
+        }
+    },
+)
+TRATAMENTOS = {10: {'nivel_criticidade': 5, 'critico': True}}
+
+
+def titulos(manuais=None):
+    return dec.montar_titulos(LINHAS, manuais or {}, TRATAMENTOS, MARCAS, HOJE)
+
+
+def test_titulos_tem_tipo_saldo_pagamentos_e_essencialidade():
+    por_parcela = {t['codigo_parcela']: t for t in titulos()}
+    assert por_parcela[1]['tipo'] == 'normal'
+    assert por_parcela[1]['atrasado'] is True
+    assert por_parcela[1]['nivel_criticidade'] == 5
+    assert por_parcela[1]['criticidade_label'] == 'Extrema'
+    assert por_parcela[2]['tipo'] == 'acordo'
+    assert por_parcela[3]['tipo'] == 'recorrente'
+    assert por_parcela[3]['nivel_criticidade'] == 1
+    assert por_parcela[4]['saldo'] == 0
+    assert por_parcela[4]['pagos'] == {date(2026, 12, 22): Decimal('40.00')}
+    assert por_parcela[5]['saldo'] == Decimal('30')
+
+
+def test_acordo_legado_e_pagamento_manual():
+    linhas = [linha(9, 10, '100', HOJE, vencimento_original=date(2026, 1, 5))]
+    manuais = {
+        9: [{'codigo_fornecedor': 10, 'valor_pago': Decimal('25')}],
+    }
+    [titulo] = dec.montar_titulos(linhas, manuais, {}, Marcas(), HOJE)
+    assert titulo['tipo'] == 'acordo'
+    assert titulo['saldo'] == Decimal('75')
+
+
+def decisao(id_, parcela, data, valor, decidido_em=datetime(2026, 12, 23, 9)):
+    return {
+        'id': id_,
+        'codigo_parcela': parcela,
+        'data_pagamento': data,
+        'valor': Decimal(valor),
+        'decidido_em': decidido_em,
+        'decidido_por_nome': 'Direção',
+    }
+
+
+def test_situacao_da_decisao():
+    por_parcela = {t['codigo_parcela']: t for t in titulos()}
+    situacao = dec.situacao_da_decisao
+    assert situacao(decisao(1, 1, HOJE, '100'), por_parcela[1], HOJE) == (
+        'aguardando',
+        0,
+    )
+    assert situacao(
+        decisao(1, 1, date(2026, 12, 22), '100', datetime(2026, 12, 22, 9)),
+        por_parcela[1],
+        HOJE,
+    ) == ('nao_pago', 0)
+    assert situacao(
+        decisao(2, 5, HOJE, '60', datetime(2026, 12, 23, 8)),
+        por_parcela[5],
+        HOJE,
+    ) == ('parcial', Decimal('30.00'))
+    assert situacao(
+        decisao(3, 4, date(2026, 12, 22), '40', datetime(2026, 12, 22, 8)),
+        por_parcela[4],
+        HOJE,
+    ) == ('pago', Decimal('40'))
+    # Pagamento anterior à decisão não conta para ela.
+    assert situacao(
+        decisao(4, 5, HOJE, '30', datetime(2026, 12, 24, 8)),
+        por_parcela[5],
+        HOJE,
+    ) == ('aguardando', 0)
+
+
+def test_painel_de_hoje_tem_pauta_calendario_e_resumo():
+    decisoes = [
+        decisao(7, 1, HOJE, '100'),
+        decisao(8, 3, date(2026, 12, 24), '80'),
+    ]
+    calendario, itens, resumo = dec.montar_painel(
+        titulos(), decisoes, HOJE, date(2026, 12, 21), date(2026, 12, 27), HOJE
+    )
+    # Pauta de hoje: atrasados em aberto, o que vence hoje e o pago hoje.
+    # Mais essencial primeiro; no mesmo fornecedor, o vencimento mais antigo.
+    assert [i['codigo_parcela'] for i in itens] == [1, 5, 2]
+    assert itens[0]['decisao']['id'] == 7
+    assert calendario[date(2026, 12, 22)]['devido'] == Decimal('40')
+    assert calendario[date(2026, 12, 22)]['realizado'] == Decimal('40.00')
+    assert calendario[HOJE]['devido'] == Decimal('50')
+    assert calendario[HOJE]['decidido'] == Decimal('100')
+    assert calendario[HOJE]['realizado'] == Decimal('30.00')
+    assert calendario[date(2026, 12, 24)]['decidido'] == Decimal('80')
+    assert calendario[date(2026, 12, 24)]['decidido_pendente'] == Decimal('80')
+    assert resumo['devido'] == Decimal('50')
+    assert resumo['em_atraso'] == Decimal('130')
+    assert resumo['decidido'] == Decimal('100')
+    assert resumo['decidido_pago'] == 0
+    assert resumo['decidido_pendente'] == Decimal('100')
+    assert resumo['realizado'] == Decimal('30.00')
+    assert resumo['pago_sem_decisao'] == Decimal('30.00')
+
+
+def test_dia_passado_nao_traz_a_pauta_de_atrasados():
+    _, itens, resumo = dec.montar_painel(
+        titulos(),
+        [],
+        date(2026, 12, 22),
+        date(2026, 12, 21),
+        date(2026, 12, 27),
+        HOJE,
+    )
+    assert [i['codigo_parcela'] for i in itens] == [4]
+    assert resumo['em_atraso'] == 0
+    assert resumo['realizado'] == Decimal('40.00')
+
+
+def usuario(perfil='usuario', telas=None, id_=7):
+    return SimpleNamespace(
+        id=id_, nome='Diretora', perfil=perfil, telas_permitidas=telas
+    )
+
+
+def test_permissoes():
+    assert dec.leitor(usuario(telas=['contas_pagar_operacao']))
+    assert dec.leitor(usuario(telas=['contas_pagar_gestao']))
+    with pytest.raises(HTTPException) as erro:
+        dec.leitor(usuario(telas=['follow_up_glosas']))
+    assert erro.value.status_code == 403
+    with pytest.raises(HTTPException):
+        dec.direcao(usuario(telas=['contas_pagar_operacao']))
+    assert dec.direcao(usuario(telas=[dec.TELA_DIRECAO]))
+    assert dec.direcao(usuario(perfil='administrador', telas=[]))
+    # Permissão padrão (None) vê, mas não decide: a tela é restrita.
+    assert dec.leitor(usuario(telas=None))
+    assert not dec.pode_decidir(usuario(telas=None))
+
+
+class Sessao:
+    def __init__(self, rowcount=0):
+        self.executions = []
+        self.commits = 0
+        self.rowcount = rowcount
+
+    def execute(self, statement, params=None):
+        self.executions.append((str(statement), params))
+        return SimpleNamespace(rowcount=self.rowcount)
+
+    def commit(self):
+        self.commits += 1
+
+
+@pytest.fixture
+def mv(monkeypatch):
+    monkeypatch.setattr(dec, '_hoje', lambda: HOJE)
+    monkeypatch.setattr(dec, '_agora', lambda: datetime(2026, 12, 23, 9, 30))
+    monkeypatch.setattr(dec, '_linhas_mv', lambda oracle: LINHAS)
+    monkeypatch.setattr(dec, '_pagamentos_manuais', lambda s: {})
+    monkeypatch.setattr(dec, '_tratamentos', lambda s: TRATAMENTOS)
+    monkeypatch.setattr(dec, 'garantir_tabela', lambda s: None)
+    monkeypatch.setattr(dec.marcas_recorrentes, 'obter', lambda s: MARCAS)
+
+
+def test_decidir_grava_e_substitui_a_decisao_anterior(mv):
+    sessao = Sessao()
+    resposta = dec.decidir(
+        dec.DecisaoInput(data=HOJE, parcelas=[1, 2, 1], observacao=' ok '),
+        usuario(telas=[dec.TELA_DIRECAO]),
+        sessao,
+        None,
+    )
+    assert resposta['quantidade'] == 2
+    assert resposta['valor'] == '150.00'
+    assert sessao.commits == 1
+    update, *inserts = sessao.executions
+    assert 'SET cancelado_em' in update[0]
+    assert update[1]['parcelas'] == [1, 2]
+    assert [p['parcela'] for _, p in inserts] == [1, 2]
+    assert inserts[0][1]['valor'] == Decimal('100')
+    assert inserts[0][1]['nivel'] == 5
+    assert inserts[1][1]['tipo'] == 'acordo'
+    assert inserts[0][1]['observacao'] == 'ok'
+    assert inserts[0][1]['fornecedor'] == '10'
+
+
+def test_decidir_recusa_data_passada_e_titulo_sem_saldo(mv):
+    with pytest.raises(HTTPException) as erro:
+        dec.decidir(
+            dec.DecisaoInput(data=date(2026, 12, 22), parcelas=[1]),
+            usuario(),
+            Sessao(),
+            None,
+        )
+    assert erro.value.status_code == 422
+    sessao = Sessao()
+    with pytest.raises(HTTPException) as erro:
+        dec.decidir(
+            dec.DecisaoInput(data=HOJE, parcelas=[1, 4, 99]),
+            usuario(),
+            sessao,
+            None,
+        )
+    assert '4, 99' in erro.value.detail
+    assert sessao.executions == []
+
+
+def test_cancelar_desfaz_sem_apagar(mv):
+    sessao = Sessao(rowcount=2)
+    resposta = dec.cancelar(
+        dec.CancelamentoInput(ids=[7, 8, 7]), usuario(), sessao
+    )
+    assert resposta['quantidade'] == 2
+    sql, params = sessao.executions[0]
+    assert sql.lstrip().startswith('UPDATE')
+    assert 'DELETE' not in sql
+    assert params['ids'] == [7, 8]
+    assert sessao.commits == 1
+
+
+def test_painel_serializa_e_informa_permissao(mv, monkeypatch):
+    monkeypatch.setattr(
+        dec, '_ler_decisoes', lambda s, i, f, p: [decisao(7, 1, HOJE, '100')]
+    )
+    resposta = dec.painel(
+        usuario(telas=['contas_pagar_operacao']), Sessao(), None
+    )
+    assert resposta['data'] == '2026-12-23'
+    assert resposta['inicio'] == '2026-12-21'
+    assert resposta['fim'] == '2026-12-27'
+    assert resposta['pode_decidir'] is False
+    assert len(resposta['calendario']) == 7
+    assert resposta['resumo']['decidido'] == '100.00'
+    assert resposta['totais_periodo']['devido'] == '230.00'
+    assert resposta['itens'][0]['decisao']['situacao'] == 'aguardando'
+    assert resposta['itens'][0]['data_vencimento'] == '2026-12-20'
+
+
+def test_periodo_limitado():
+    with pytest.raises(HTTPException):
+        dec._periodo(HOJE, date(2026, 12, 1), date(2027, 3, 1))
+    with pytest.raises(HTTPException):
+        dec._periodo(HOJE, date(2026, 12, 2), date(2026, 12, 1))
