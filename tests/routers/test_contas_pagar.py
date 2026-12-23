@@ -3,8 +3,12 @@
 from copy import deepcopy
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import Mock
+
+import pytest
+from fastapi import HTTPException
 
 from app_prontocardio.routers import contas_pagar
 
@@ -46,6 +50,76 @@ class FakeSession:
 
     def commit(self):
         self.commits += 1
+
+
+CAMPOS_DO_PAGAMENTO = ('valor_honrado_oracle', 'pagamentos_mv')
+CAMPOS_DO_ACORDO = {
+    'vencimento_original': 'vencimento_original',
+    'data_acordo': 'data_acordo',
+    'acordo_parcela_nova': 'parcela_nova',
+    'vencimento_anterior': 'vencimento_anterior',
+    'data_alteracao_vencimento': 'data_alteracao_vencimento',
+}
+
+
+def respostas_em_partes(titulos):
+    """Respostas do MV à leitura dos fornecedores em partes.
+
+    Títulos, pagamentos e acordos (ORACLE_*_TODOS_QUERY), montados a partir
+    de linhas no formato de ORACLE_TITULOS_QUERY.
+    """
+    return [
+        [
+            {
+                campo: valor
+                for campo, valor in titulo.items()
+                if campo not in CAMPOS_DO_PAGAMENTO
+                and campo not in CAMPOS_DO_ACORDO
+            }
+            for titulo in titulos
+        ],
+        [
+            {
+                'codigo_parcela_pk': titulo['codigo_parcela_pk'],
+                'valor_pago': titulo.get('valor_honrado_oracle') or 0,
+                'pagamentos_mv': titulo.get('pagamentos_mv'),
+            }
+            for titulo in titulos
+        ],
+        [
+            {
+                'cd_itcon_pag': titulo['codigo_parcela_pk'],
+                **{
+                    coluna: titulo.get(campo)
+                    for campo, coluna in CAMPOS_DO_ACORDO.items()
+                },
+            }
+            for titulo in titulos
+            if any(titulo.get(campo) for campo in CAMPOS_DO_ACORDO)
+        ],
+    ]
+
+
+def titulo_mv(codigo, parcela, valor, vencimento, **campos):
+    return {
+        'codigo_fornecedor': codigo,
+        'referencia_sem_cadastro': None,
+        'nome_fornecedor': f'Fornecedor {codigo}',
+        'codigo_parcela_pk': parcela,
+        'codigo_contas_pagar': parcela + 1000,
+        'numero_documento': f'NF-{parcela}',
+        'descricao_conta': 'Teste',
+        'numero_parcela': 1,
+        'data_lancamento': date(2026, 1, 2),
+        'data_emissao': date(2026, 1, 2),
+        'valor_duplicata': Decimal(valor),
+        'valor_nota_fiscal': Decimal(valor),
+        'data_vencimento': vencimento,
+        'tipo_quitacao': 'comprometido',
+        'classificacao': None,
+        'valor_honrado_oracle': Decimal('0'),
+        **campos,
+    }
 
 
 def test_consulta_oracle_converte_saldos_e_atraso(monkeypatch):
@@ -839,18 +913,60 @@ def test_listagem_repassa_incluir_pagos_so_aos_titulos(monkeypatch):
     assert consulta.call_count == 2
 
 
-def test_consulta_fornecedores_so_lista_quitados_quando_pedido():
-    oracle = FakeSession([[], []])
-    contas_pagar._consultar_oracle(oracle)
-    contas_pagar._consultar_oracle(oracle, incluir_pagos=True)
+def test_consulta_fornecedores_so_lista_quitados_quando_pedido(monkeypatch):
+    monkeypatch.setattr(
+        contas_pagar, '_hoje_hospital', lambda: date(2026, 9, 17)
+    )
+    titulos = [
+        titulo_mv(
+            1,
+            11,
+            '100',
+            date(2026, 9, 1),
+            tipo_quitacao='quitado',
+            valor_honrado_oracle=Decimal('100'),
+        ),
+        titulo_mv(
+            2,
+            21,
+            '300',
+            date(2026, 9, 1),
+            tipo_quitacao='quitado',
+            valor_honrado_oracle=Decimal('290'),
+            classificacao='ACORDO',
+        ),
+        titulo_mv(
+            2, 22, '50', date(2026, 9, 1), valor_honrado_oracle=Decimal('20')
+        ),
+    ]
+    abertos = [t for t in titulos if t['tipo_quitacao'] != 'quitado']
+    oracle = FakeSession([
+        *respostas_em_partes(abertos),
+        *respostas_em_partes(titulos),
+    ])
 
-    sql = oracle.executions[0][0]
-    assert 'HAVING SUM(saldo) > 0 OR :incluir_pagos = 1' in sql
-    assert ":incluir_pagos = 1 AND p.tipo_quitacao = 'quitado'" in sql
-    # Paid titles never add to the supplier amounts (valor, honrado, saldo)
-    # nor go through the financeiro v2 rules (three indicators).
-    assert sql.count("WHEN p.tipo_quitacao = 'quitado' THEN 0") == 6
-    assert [p['incluir_pagos'] for _, p in oracle.executions] == [0, 1]
+    padrao = contas_pagar._consultar_oracle(oracle)
+    com_pagos = contas_pagar._consultar_oracle(oracle, incluir_pagos=True)
+
+    # A consulta de títulos só traz quitados com incluir_pagos.
+    sql_titulos = oracle.executions[0][0]
+    assert ":incluir_pagos = 1 AND p.tipo_quitacao = 'quitado'" in sql_titulos
+    assert [p['incluir_pagos'] for _, p in oracle.executions[::3]] == [0, 1]
+    assert [f['codigo_fornecedor'] for f in padrao] == [2]
+    # Fornecedor só com pagos aparece só com incluir_pagos, sem saldo.
+    assert sorted(f['codigo_fornecedor'] for f in com_pagos) == [1, 2]
+    so_pagos = next(f for f in com_pagos if f['codigo_fornecedor'] == 1)
+    assert so_pagos['saldo_a_pagar'] == 0
+    assert so_pagos['valor_total'] == 0
+    assert so_pagos['valor_total_honrado'] == 0
+    # Quitados não somam em valor, honrado, saldo nem nas regras v2.
+    for fornecedor in (padrao[0], com_pagos[1]):
+        assert fornecedor['codigo_fornecedor'] == 2
+        assert fornecedor['valor_total'] == Decimal('50')
+        assert fornecedor['valor_total_honrado'] == Decimal('20')
+        assert fornecedor['saldo_a_pagar'] == Decimal('30')
+        assert fornecedor['valor_acordos_v2'] == 0
+        assert fornecedor['valor_vencidos_sem_acordo_v2'] == Decimal('30')
 
 
 def test_fornecedor_so_com_pagos_aparece_por_ultimo_sem_alterar_resumo(
@@ -1074,7 +1190,7 @@ def test_listagem_filtra_fornecedores_pelo_card_sem_alterar_resumo(
 
 
 def test_consultas_so_excluem_provisoes_de_oc_quando_pedido():
-    oracle = FakeSession([[], [], [], []])
+    oracle = FakeSession([])
     contas_pagar._consultar_oracle(oracle)
     contas_pagar._consultar_oracle(oracle, excluir_provisoes_oc=True)
     contas_pagar._consultar_titulos_oracle(oracle, [1])
@@ -1082,6 +1198,11 @@ def test_consultas_so_excluem_provisoes_de_oc_quando_pedido():
         oracle, [1], excluir_provisoes_oc=True
     )
 
+    # Fornecedores: títulos, pagamentos e acordos; o filtro vai nos títulos.
+    oracle.executions = [
+        *oracle.executions[0:6:3],
+        *oracle.executions[6:],
+    ]
     for sql, _ in oracle.executions:
         assert 'MAX(v.descricao_do_processo_prov) AS processo_provisao' in sql
         assert contas_pagar.FILTRO_PROVISAO_OC_SQL in sql
@@ -1163,30 +1284,98 @@ def test_listagem_repassa_exclusao_de_provisoes_oc_a_todas_consultas(
 
 
 def test_filtrar_ou_limpar_com_o_mesmo_periodo_nao_consulta_a_view_de_novo():
-    linha = {
-        'codigo_fornecedor': 10,
-        'nome_fornecedor': 'Fornecedor Teste',
-        'valor_total': '100',
-        'valor_total_vencido': '0',
-        'valor_total_honrado': '0',
-        'saldo_a_pagar': '100',
-        'valor_corrente': '100',
-        'vencimento_mais_antigo': None,
-        'novos_vencidos_7d': '0',
-        'titulos_vencidos': 0,
-        'titulos_correntes': 1,
-    }
-    oracle = FakeSession([[linha], [linha]])
+    titulos = [titulo_mv(10, 1, '100', date(2099, 1, 10))]
+    oracle = FakeSession([
+        *respostas_em_partes(titulos),
+        *respostas_em_partes(titulos),
+    ])
 
     primeira = contas_pagar._consultar_oracle(oracle)
     primeira[0]['titulos'].append('alterado pela rota')
     segunda = contas_pagar._consultar_oracle(oracle)
     contas_pagar._consultar_oracle(oracle, incluir_pagos=True)
 
-    # A 2ª chamada igual veio do cache; com incluir_pagos consulta de novo.
-    assert [p['incluir_pagos'] for _, p in oracle.executions] == [0, 1]
+    # A 2ª chamada igual veio do cache; com incluir_pagos consulta de novo
+    # (títulos, pagamentos e acordos).
+    assert len(oracle.executions) == 6
+    assert [p['incluir_pagos'] for _, p in oracle.executions[::3]] == [0, 1]
     assert segunda[0]['titulos'] == []
     assert segunda[0]['codigo_fornecedor'] == 10
+    assert segunda[0]['valor_corrente'] == Decimal('100')
+
+
+class FalhaMV(contas_pagar.SQLAlchemyError):
+    pass
+
+
+class SessaoQueFalha:
+    def execute(self, *_args, **_kwargs):
+        raise FalhaMV('DPY-4024: call timeout of 20000 ms exceeded')
+
+
+def test_operacao_usa_a_ultima_leitura_boa_quando_o_mv_falha(monkeypatch):
+    cache = contas_pagar.cache_contas_pagar
+    agora = [1_798_027_200.0]  # 23/12/2026 09:00 em Brasília
+    monkeypatch.setattr(cache, '_agora', lambda: agora[0])
+    monkeypatch.setattr(cache, 'ttl_segundos', 120)
+    titulos = [titulo_mv(10, 1, '100', date(2099, 1, 10))]
+    boa = contas_pagar._consultar_oracle(
+        FakeSession(respostas_em_partes(titulos)), usar_reserva=True
+    )
+    assert contas_pagar._horario_da_reserva() is None
+
+    cache._itens.clear()  # cache curto vencido
+    agora[0] += 3 * 3600
+    contas_pagar.reserva_usada.set(None)
+    reserva = contas_pagar._consultar_oracle(
+        SessaoQueFalha(), usar_reserva=True
+    )
+    assert reserva == boa
+    assert contas_pagar._horario_da_reserva() == '2026-12-23T09:00:00-03:00'
+
+    # Fora da Operação (sem reserva) a falha continua sendo 503.
+    cache._itens.clear()
+    with pytest.raises(HTTPException) as erro:
+        contas_pagar._consultar_oracle(SessaoQueFalha())
+    assert erro.value.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+
+    # Reserva com mais de um dia não vale.
+    agora[0] += 25 * 3600
+    with pytest.raises(HTTPException):
+        contas_pagar._consultar_oracle(SessaoQueFalha(), usar_reserva=True)
+
+
+def test_listagem_da_reserva_avisa_o_horario_e_nao_grava_snapshot(
+    monkeypatch,
+):
+    contas_pagar.reserva_usada.set(None)
+    lida_em = 1_798_027_200.0
+
+    def consulta(*_args, **_kwargs):
+        contas_pagar.reserva_usada.set(lida_em)
+        return []
+
+    snapshot = Mock()
+    monkeypatch.setattr(contas_pagar, '_consultar_oracle', consulta)
+    monkeypatch.setattr(contas_pagar, '_registrar_snapshot', snapshot)
+    monkeypatch.setattr(contas_pagar, '_pagamentos_manuais', lambda s: {})
+    monkeypatch.setattr(contas_pagar, '_tratamentos', lambda s: {})
+    monkeypatch.setattr(contas_pagar, '_historico', lambda s: [])
+    monkeypatch.setattr(
+        contas_pagar, '_valor_vencido_inicio_acompanhamento', lambda s: None
+    )
+    resultado = contas_pagar.listar_contas_pagar(
+        _=None,
+        session=None,
+        oracle=None,
+        q=None,
+        criticidade='todos',
+        status=None,
+        page=1,
+        page_size=20,
+    )
+    assert resultado['dados_mv_em'] == '2026-12-23T09:00:00-03:00'
+    snapshot.assert_not_called()
 
 
 def test_lista_de_pagamentos_cabe_no_limite_do_listagg():

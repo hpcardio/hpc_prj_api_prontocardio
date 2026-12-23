@@ -30,6 +30,7 @@ from app_prontocardio.services import recorrencia as recorrencia_svc
 from app_prontocardio.services.cache_mv import (
     cache_contas_pagar,
     chave_da_consulta,
+    reserva_usada,
 )
 from app_prontocardio.services.payables_mv import read_payables_rows
 from app_prontocardio.settings import Settings
@@ -49,6 +50,15 @@ MAX_IDENTIFICADOR_SEM_CADASTRO = 2000
 
 def _hoje_hospital() -> date:
     return datetime.now(FUSO_HOSPITAL).date()
+
+
+def _horario_da_reserva() -> str | None:
+    lida_em = reserva_usada.get()
+    if lida_em is None:
+        return None
+    return datetime.fromtimestamp(lida_em, FUSO_HOSPITAL).isoformat(
+        timespec='seconds'
+    )
 
 
 class TratamentoInput(BaseModel):
@@ -278,128 +288,6 @@ acordos AS (
              FROM acordos_parcelados
       )
 )"""
-
-
-ORACLE_FORNECEDORES_QUERY = text(f"""
-WITH {ACORDOS_CTE},
-pagamentos_distintos AS (
-    SELECT codigo_parcela_pk,
-           codigo_pagamento_pk,
-           MAX(NVL(valor_pago, 0)) AS valor_pago
-      FROM dbamv.HPC_V_CONTAS_A_PAGAR
-     WHERE codigo_pagamento_pk IS NOT NULL
-       AND data_de_estorno IS NULL
-     GROUP BY codigo_parcela_pk, codigo_pagamento_pk
-),
-pagamentos AS (
-    SELECT codigo_parcela_pk, SUM(valor_pago) AS valor_pago
-      FROM pagamentos_distintos
-     GROUP BY codigo_parcela_pk
-),
-parcelas AS (
-    SELECT v.codigo_do_fornecedor AS codigo_fornecedor,
-           {REFERENCIA_SEM_CADASTRO_SQL} AS referencia_sem_cadastro,
-           MAX(v.nome_fornecedor) AS nome_fornecedor,
-           v.codigo_parcela_pk,
-           MAX(NVL(v.valor_da_duplicata, 0)) AS valor_duplicata,
-           MIN(TO_DATE(v.dt_vencimento, 'DD/MM/YYYY')) AS data_vencimento,
-           MAX(v.tipo_de_quitacao) AS tipo_quitacao,
-           MAX(v.classificacao) AS classificacao,
-           MAX(v.descricao_do_processo_prov) AS processo_provisao,
-           MAX(v.codigo_do_contas_a_pagar) AS codigo_contas_pagar,
-           MAX(a.vencimento_original) AS vencimento_original
-      FROM dbamv.HPC_V_CONTAS_A_PAGAR v
-      LEFT JOIN acordos a ON a.cd_itcon_pag = v.codigo_parcela_pk
-     GROUP BY v.codigo_do_fornecedor, v.codigo_parcela_pk,
-              {REFERENCIA_SEM_CADASTRO_SQL}
-),
-saldos AS (
-    SELECT p.codigo_fornecedor,
-           p.referencia_sem_cadastro,
-           p.nome_fornecedor,
-           p.data_vencimento,
-           p.vencimento_original,
-           -- Financeiro v2 (services/financeiro_v2.py): acordo pela
-           -- classificação ou pela observação do MV. A observação da view é
-           -- CON_PAG.DS_OBSERVACAO: lida pela chave, só nas parcelas que
-           -- sobram, em vez de agregada em todas as linhas da view. Quitadas
-           -- (saldo zero) não passam pelas regras.
-           {
-    financeiro_v2.colunas_sql(
-        'p.classificacao',
-        'obs.ds_observacao',
-        ignorar="p.tipo_quitacao = 'quitado'",
-    )
-},
-           -- Paid titles only make the supplier listable: every amount
-           -- below counts open titles alone.
-           CASE WHEN p.tipo_quitacao = 'quitado' THEN 0
-                ELSE p.valor_duplicata END AS valor_duplicata,
-           CASE WHEN p.tipo_quitacao = 'quitado' THEN 0
-                ELSE LEAST(p.valor_duplicata, NVL(pg.valor_pago, 0))
-           END AS valor_honrado,
-           CASE WHEN p.tipo_quitacao = 'quitado' THEN 0
-                ELSE GREATEST(p.valor_duplicata - NVL(pg.valor_pago, 0), 0)
-           END AS saldo
-      FROM parcelas p
-      LEFT JOIN pagamentos pg ON pg.codigo_parcela_pk = p.codigo_parcela_pk
-      LEFT JOIN dbamv.CON_PAG obs ON obs.cd_con_pag = p.codigo_contas_pagar
-     WHERE (
-           p.tipo_quitacao IN ('previsto', 'comprometido', 'parcialmente pago')
-           OR (:incluir_pagos = 1 AND p.tipo_quitacao = 'quitado')
-     )
-       AND (:data_inicio IS NULL OR p.data_vencimento >= :data_inicio)
-       AND (:data_fim IS NULL OR p.data_vencimento <= :data_fim)
-       AND {FILTRO_CLASSIFICACAO_SQL}
-       AND {FILTRO_PROVISAO_OC_SQL}
-)
-SELECT codigo_fornecedor,
-       referencia_sem_cadastro,
-       MAX(nome_fornecedor) AS nome_fornecedor,
-       SUM(valor_duplicata) AS valor_total,
-       SUM(valor_honrado) AS valor_total_honrado,
-       SUM(saldo) AS saldo_a_pagar,
-       SUM(CASE WHEN data_vencimento <= :hoje THEN saldo ELSE 0 END) AS valor_a_pagar_ate_hoje,
-       -- Dívida vencida = em atraso + em acordo (dívida vencida renegociada
-       -- que ainda vai vencer); o acordo sai do "a vencer".
-       SUM(CASE WHEN data_vencimento < TRUNC(SYSDATE)
-                  OR vencimento_original IS NOT NULL THEN saldo ELSE 0 END) AS valor_total_vencido,
-       SUM(CASE WHEN data_vencimento < TRUNC(SYSDATE) THEN saldo ELSE 0 END) AS valor_vencido_em_atraso,
-       SUM(CASE WHEN data_vencimento >= TRUNC(SYSDATE)
-                 AND vencimento_original IS NOT NULL THEN saldo ELSE 0 END) AS valor_em_acordo,
-       COUNT(CASE WHEN data_vencimento >= TRUNC(SYSDATE)
-                   AND vencimento_original IS NOT NULL AND saldo > 0 THEN 1 END) AS titulos_em_acordo,
-       SUM(CASE WHEN data_vencimento >= TRUNC(SYSDATE)
-                 AND vencimento_original IS NULL THEN saldo ELSE 0 END) AS valor_corrente,
-       MIN(CASE WHEN data_vencimento < TRUNC(SYSDATE) AND saldo > 0 THEN data_vencimento END) AS vencimento_mais_antigo,
-       SUM(CASE WHEN data_vencimento BETWEEN TRUNC(SYSDATE) - 6 AND TRUNC(SYSDATE) - 1 THEN saldo ELSE 0 END) AS novos_vencidos_7d,
-       SUM(CASE WHEN data_vencimento = TRUNC(SYSDATE) - 1 THEN saldo ELSE 0 END) AS vencidos_dia_anterior,
-       COUNT(CASE WHEN data_vencimento < TRUNC(SYSDATE) AND saldo > 0 THEN 1 END) AS titulos_vencidos,
-       COUNT(CASE WHEN data_vencimento >= TRUNC(SYSDATE) AND vencimento_original IS NULL
-                   AND saldo > 0 THEN 1 END) AS titulos_correntes,
-       -- Financeiro v2: quatro grupos sem sobreposição (data do hospital).
-       SUM(CASE WHEN acordo_v2 = 0 AND data_vencimento < :hoje THEN saldo ELSE 0 END) AS valor_vencidos_sem_acordo_v2,
-       SUM(CASE WHEN acordo_v2 = 1 THEN saldo ELSE 0 END) AS valor_acordos_v2,
-       SUM(CASE WHEN acordo_v2 = 1 AND data_vencimento < :hoje THEN saldo ELSE 0 END) AS valor_acordos_vencidos_v2,
-       SUM(CASE WHEN acordo_v2 = 1 AND data_vencimento >= :hoje THEN saldo ELSE 0 END) AS valor_acordos_a_vencer_v2,
-       SUM(CASE WHEN acordo_v2 = 1 AND data_vencimento IS NULL THEN saldo ELSE 0 END) AS valor_acordos_sem_venc_v2,
-       SUM(CASE WHEN acordo_v2 = 1 AND acordo_classe = 0 THEN saldo ELSE 0 END) AS valor_acordos_so_observacao_v2,
-       SUM(CASE WHEN conflito_v2 = 1 OR (acordo_v2 = 1 AND acordo_classe = 0) THEN saldo ELSE 0 END) AS valor_pendencia_classif_v2,
-       SUM(CASE WHEN acordo_v2 = 0 AND data_vencimento >= :hoje THEN saldo ELSE 0 END) AS valor_demais_a_vencer_v2,
-       SUM(CASE WHEN acordo_v2 = 0 AND data_vencimento IS NULL THEN saldo ELSE 0 END) AS valor_sem_vencimento_v2,
-       COUNT(CASE WHEN acordo_v2 = 0 AND data_vencimento < :hoje AND saldo > 0 THEN 1 END) AS titulos_vencidos_sem_acordo_v2,
-       COUNT(CASE WHEN acordo_v2 = 1 AND saldo > 0 THEN 1 END) AS titulos_acordos_v2,
-       COUNT(CASE WHEN acordo_v2 = 0 AND data_vencimento >= :hoje AND saldo > 0 THEN 1 END) AS titulos_demais_a_vencer_v2,
-       COUNT(CASE WHEN acordo_v2 = 0 AND data_vencimento IS NULL AND saldo > 0 THEN 1 END) AS titulos_sem_vencimento_v2
-  FROM (
-       SELECT s.*,
-              {financeiro_v2.ACORDO_V2_SQL} AS acordo_v2,
-              {financeiro_v2.CONFLITO_V2_SQL} AS conflito_v2
-         FROM saldos s
-  )
- GROUP BY codigo_fornecedor, referencia_sem_cadastro
-HAVING SUM(saldo) > 0 OR :incluir_pagos = 1
-""")
 
 
 # Pagamentos do MV listados por parcela (ver LISTAGG em ORACLE_TITULOS_QUERY).
@@ -670,6 +558,7 @@ def _consultar_oracle(
     classificacao: str | None = None,
     incluir_pagos: bool = False,
     excluir_provisoes_oc: bool = False,
+    usar_reserva: bool = False,
 ) -> list[dict]:
     parametros = {
         'data_inicio': data_inicio,
@@ -680,18 +569,21 @@ def _consultar_oracle(
         'excluir_provisoes_oc': 1 if excluir_provisoes_oc else 0,
         'processo_provisao_oc': PROCESSO_PROVISAO_OC,
     }
+    chave = chave_da_consulta('fornecedores', parametros)
+
+    def carregar():
+        return _linhas_fornecedores_em_partes(session, parametros)
+
     try:
         # Filtros, limpeza e paginação repetem estes parâmetros: o resultado
-        # da view fica em cache curto (services/cache_mv.py).
-        rows = cache_contas_pagar.linhas(
-            chave_da_consulta('fornecedores', parametros),
-            lambda: read_payables_rows(
-                session,
-                ORACLE_FORNECEDORES_QUERY.execution_options(
-                    prontoglosa_fetch_rows=1000
-                ),
-                parametros,
-            ),
+        # da view fica em cache curto (services/cache_mv.py). Na Operação,
+        # se o MV falhar, vale a última leitura boa (com o horário dela).
+        rows = (
+            cache_contas_pagar.linhas_com_reserva(
+                chave, carregar, falhas=(SQLAlchemyError,)
+            )
+            if usar_reserva
+            else cache_contas_pagar.linhas(chave, carregar)
         )
     except SQLAlchemyError as exc:
         raise HTTPException(
@@ -742,6 +634,80 @@ def _consultar_oracle(
     return resultado
 
 
+FILTROS_TITULOS = (
+    'data_inicio',
+    'data_fim',
+    'classificacao',
+    'incluir_pagos',
+    'excluir_provisoes_oc',
+    'processo_provisao_oc',
+)
+
+
+def _linhas_fornecedores_em_partes(session: Session, parametros: dict):
+    """Totais por fornecedor, no formato da antiga consulta única.
+
+    A consulta que agrupava a HPC_V_CONTAS_A_PAGAR inteira com acordos,
+    pagamentos e observações passou a levar de 9 a 40 s e a estourar
+    PAYABLES_MV_CALL_TIMEOUT_MS (20 s), derrubando a Operação. Títulos,
+    pagamentos e acordos são lidos em separado (poucos segundos cada, como na
+    exportação completa) e somados por _agrupar_fornecedores, a mesma regra
+    dos fornecedores com pagamento manual. Como na consulta antiga:
+    títulos quitados não entram em valor, honrado nem saldo, e fornecedor sem
+    saldo só aparece com incluir_pagos.
+    """
+    filtros = {campo: parametros[campo] for campo in FILTROS_TITULOS}
+    origem = {}
+    titulos = []
+    for row in _ler_titulos_todos(session, filtros):
+        if row['codigo_parcela_pk'] is None:
+            continue
+        titulo = _titulo_da_linha(row)
+        codigo, referencia, nome = origem.get(
+            titulo['codigo_fornecedor'],
+            (
+                row['codigo_fornecedor'],
+                row.get('referencia_sem_cadastro'),
+                None,
+            ),
+        )
+        if row['nome_fornecedor'] and (
+            nome is None or row['nome_fornecedor'] > nome
+        ):
+            nome = row['nome_fornecedor']
+        origem[titulo['codigo_fornecedor']] = (codigo, referencia, nome)
+        titulos.append(titulo)
+    linhas = []
+    for fornecedor in _agrupar_fornecedores(titulos, {}):
+        if (
+            fornecedor['saldo_a_pagar'] <= 0
+            and not parametros['incluir_pagos']
+        ):
+            continue
+        abertos = [
+            titulo
+            for titulo in fornecedor.pop('titulos')
+            if titulo.get('tipo_quitacao') != 'quitado'
+        ]
+        codigo, referencia, nome = origem[fornecedor['codigo_fornecedor']]
+        for campo in ('sem_cadastro', 'dias_atraso', 'total_dias_vencidos'):
+            fornecedor.pop(campo)
+        fornecedor.update({
+            'codigo_fornecedor': codigo,
+            'referencia_sem_cadastro': referencia,
+            'nome_fornecedor': nome,
+            'valor_total': sum(
+                (titulo['valor_total'] for titulo in abertos), Decimal('0')
+            ),
+            'valor_total_honrado': sum(
+                (titulo['valor_total_honrado'] for titulo in abertos),
+                Decimal('0'),
+            ),
+        })
+        linhas.append(fornecedor)
+    return linhas
+
+
 def _ler_titulos_todos(session: Session, filtros: dict) -> list[dict]:
     """Linhas de ORACLE_TITULOS_QUERY para todos os fornecedores."""
 
@@ -787,6 +753,7 @@ def _consultar_titulos_oracle(
     classificacao: str | None = None,
     incluir_pagos: bool = False,
     excluir_provisoes_oc: bool = False,
+    usar_reserva: bool = False,
 ) -> list[dict]:
     if not codigos_fornecedor:
         return []
@@ -826,73 +793,83 @@ def _consultar_titulos_oracle(
                 'referencias_sem_cadastro': referencias,
                 **filtros,
             }
-            rows = cache_contas_pagar.linhas(
-                chave_da_consulta('titulos', parametros),
-                lambda: read_payables_rows(
+            chave = chave_da_consulta('titulos', parametros)
+
+            def carregar():
+                return read_payables_rows(
                     session,
                     ORACLE_TITULOS_QUERY.execution_options(
                         prontoglosa_fetch_rows=1000
                     ),
                     parametros,
-                ),
+                )
+
+            rows = (
+                cache_contas_pagar.linhas_com_reserva(
+                    chave, carregar, falhas=(SQLAlchemyError,)
+                )
+                if usar_reserva
+                else cache_contas_pagar.linhas(chave, carregar)
             )
     except SQLAlchemyError as exc:
         raise HTTPException(
             status_code=HTTPStatus.SERVICE_UNAVAILABLE,
             detail='Não foi possível consultar a HPC_V_CONTAS_A_PAGAR.',
         ) from exc
-    resultado = []
-    for row in rows:
-        if row['codigo_parcela_pk'] is None:
-            continue
-        resultado.append({
-            'codigo_fornecedor': _identidade_fornecedor(row),
-            'sem_cadastro': row['codigo_fornecedor'] is None,
-            'nome_fornecedor': row['nome_fornecedor'] or 'Fornecedor sem nome',
-            'codigo_parcela': int(row['codigo_parcela_pk']),
-            'codigo_contas_pagar': int(row['codigo_contas_pagar'])
-            if row['codigo_contas_pagar'] is not None
-            else None,
-            'numero_documento': row['numero_documento'],
-            'descricao_conta': row['descricao_conta'],
-            'observacao': row.get('observacao'),
-            'valor_desconto': _decimal_opcional(row.get('valor_desconto')),
-            'valor_acrescimo': _decimal_opcional(row.get('valor_acrescimo')),
-            'data_pagamento_mv': _normalizar_data(
-                row.get('data_pagamento_mv')
-            ),
-            'numero_parcela': row['numero_parcela'],
-            'data_lancamento': _normalizar_data(row['data_lancamento']),
-            'data_emissao': _normalizar_data(row['data_emissao']),
-            'valor_total': _decimal(row['valor_duplicata']),
-            'valor_nota_fiscal': _decimal(row['valor_nota_fiscal'])
-            if row.get('valor_nota_fiscal') is not None
-            else None,
-            'data_vencimento': _normalizar_data(row['data_vencimento']),
-            'tipo_quitacao': row['tipo_quitacao'],
-            'classificacao': row.get('classificacao'),
-            'valor_honrado_oracle': _decimal(row['valor_honrado_oracle']),
-            'pagamentos_mv': _pagamentos_mv(row.get('pagamentos_mv')),
-            'cd_multi_empresa': int(row['cd_multi_empresa'])
-            if row.get('cd_multi_empresa') is not None
-            else None,
-            'empresa': row.get('empresa'),
-            'codigo_processo': _inteiro_opcional(row.get('codigo_processo')),
-            'processo': row.get('processo'),
-            'codigo_conta_contabil': _inteiro_opcional(
-                row.get('codigo_conta_contabil')
-            ),
-            'conta_contabil': row.get('conta_contabil'),
-            # Acordo: vencimento original (já vencido) e data em que o
-            # vencimento foi alterado no MV.
-            'data_vencimento_original': _normalizar_data(
-                row.get('vencimento_original')
-            ),
-            'data_acordo': _normalizar_data(row.get('data_acordo')),
-            'acordo_parcela_nova': bool(row.get('acordo_parcela_nova')),
-            **_vencimento_anterior(row),
-        })
-    return resultado
+    return [
+        _titulo_da_linha(row)
+        for row in rows
+        if row['codigo_parcela_pk'] is not None
+    ]
+
+
+def _titulo_da_linha(row) -> dict:
+    """Título de uma linha de ORACLE_TITULOS_QUERY (ou da leitura em partes)."""
+    return {
+        'codigo_fornecedor': _identidade_fornecedor(row),
+        'sem_cadastro': row['codigo_fornecedor'] is None,
+        'nome_fornecedor': row['nome_fornecedor'] or 'Fornecedor sem nome',
+        'codigo_parcela': int(row['codigo_parcela_pk']),
+        'codigo_contas_pagar': int(row['codigo_contas_pagar'])
+        if row['codigo_contas_pagar'] is not None
+        else None,
+        'numero_documento': row['numero_documento'],
+        'descricao_conta': row['descricao_conta'],
+        'observacao': row.get('observacao'),
+        'valor_desconto': _decimal_opcional(row.get('valor_desconto')),
+        'valor_acrescimo': _decimal_opcional(row.get('valor_acrescimo')),
+        'data_pagamento_mv': _normalizar_data(row.get('data_pagamento_mv')),
+        'numero_parcela': row['numero_parcela'],
+        'data_lancamento': _normalizar_data(row['data_lancamento']),
+        'data_emissao': _normalizar_data(row['data_emissao']),
+        'valor_total': _decimal(row['valor_duplicata']),
+        'valor_nota_fiscal': _decimal(row['valor_nota_fiscal'])
+        if row.get('valor_nota_fiscal') is not None
+        else None,
+        'data_vencimento': _normalizar_data(row['data_vencimento']),
+        'tipo_quitacao': row['tipo_quitacao'],
+        'classificacao': row.get('classificacao'),
+        'valor_honrado_oracle': _decimal(row['valor_honrado_oracle']),
+        'pagamentos_mv': _pagamentos_mv(row.get('pagamentos_mv')),
+        'cd_multi_empresa': int(row['cd_multi_empresa'])
+        if row.get('cd_multi_empresa') is not None
+        else None,
+        'empresa': row.get('empresa'),
+        'codigo_processo': _inteiro_opcional(row.get('codigo_processo')),
+        'processo': row.get('processo'),
+        'codigo_conta_contabil': _inteiro_opcional(
+            row.get('codigo_conta_contabil')
+        ),
+        'conta_contabil': row.get('conta_contabil'),
+        # Acordo: vencimento original (já vencido) e data em que o
+        # vencimento foi alterado no MV.
+        'data_vencimento_original': _normalizar_data(
+            row.get('vencimento_original')
+        ),
+        'data_acordo': _normalizar_data(row.get('data_acordo')),
+        'acordo_parcela_nova': bool(row.get('acordo_parcela_nova')),
+        **_vencimento_anterior(row),
+    }
 
 
 def _vencimento_anterior(row) -> dict:
@@ -1741,6 +1718,9 @@ def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
         _resolver_quadrante(nivel_criticidade, faixa_atraso, quadrante)
     )
     pagamentos_por_titulo = _pagamentos_manuais(session)
+    # Se o MV falhar, a Operação mostra a última leitura boa com o horário
+    # dela (dados_mv_em) em vez de ficar sem dados.
+    reserva_usada.set(None)
     fornecedores = _consultar_oracle(
         oracle,
         data_inicio=data_inicio,
@@ -1748,6 +1728,7 @@ def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
         classificacao=classificacao,
         incluir_pagos=incluir_pagos,
         excluir_provisoes_oc=excluir_provisoes_oc,
+        usar_reserva=True,
     )
     opcoes = []
     if incluir_opcoes:
@@ -1756,6 +1737,7 @@ def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
                 oracle,
                 incluir_pagos=incluir_pagos,
                 excluir_provisoes_oc=excluir_provisoes_oc,
+                usar_reserva=True,
             )
             if data_inicio or data_fim or classificacao
             else fornecedores
@@ -1784,6 +1766,7 @@ def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
             data_fim=data_fim,
             classificacao=classificacao,
             excluir_provisoes_oc=excluir_provisoes_oc,
+            usar_reserva=True,
         )
         fornecedores_manuais = {
             item['codigo_fornecedor']: item
@@ -1824,9 +1807,10 @@ def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
     _enriquecer_fornecedores(fornecedores, tratamentos)
 
     vencidos = [item for item in fornecedores if item['saldo_a_pagar'] > 0]
-    # The daily snapshot only records the whole base.
+    # The daily snapshot only records the whole base, read from MV now.
     if (
         not exportar
+        and reserva_usada.get() is None
         and not data_inicio
         and not data_fim
         and not classificacao
@@ -2117,6 +2101,9 @@ def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
         # Vencidos sem acordos / Acordos: mesma base do resumo acima.
         'financeiro_v2': financeiro_v2.resumo(vencidos, _hoje_hospital()),
         'gerado_em': _hoje_hospital().isoformat(),
+        # Preenchido só quando o MV falhou e a listagem veio da última
+        # leitura boa: horário dessa leitura (fuso do hospital).
+        'dados_mv_em': _horario_da_reserva(),
         'recorrencia': {
             'habilitada': habilitada,
             'versao': marcas.versao if marcas is not None else None,
