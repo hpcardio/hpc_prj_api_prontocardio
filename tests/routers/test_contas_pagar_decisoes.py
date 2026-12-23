@@ -344,6 +344,7 @@ def test_painel_serializa_e_informa_permissao(mv, monkeypatch):
     assert resposta['inicio'] == '2026-12-21'
     assert resposta['fim'] == '2026-12-27'
     assert resposta['pode_decidir'] is False
+    assert resposta['pode_alterar_vencimento'] is False
     assert len(resposta['calendario']) == 7
     assert resposta['resumo']['decidido'] == '100.00'
     assert resposta['totais_periodo']['devido'] == '230.00'
@@ -409,3 +410,120 @@ def test_periodo_limitado():
         dec._periodo(HOJE, date(2026, 12, 1), date(2027, 3, 1))
     with pytest.raises(HTTPException):
         dec._periodo(HOJE, date(2026, 12, 2), date(2026, 12, 1))
+
+
+# ------------------------------------------------- histórico de vencimento
+
+ALTERACAO_RC = {
+    'id': 1,
+    'alterado_em': datetime(2026, 12, 23, 10, 15),
+    'vencimento_anterior': date(2026, 12, 20),
+    'vencimento_novo': date(2026, 12, 30),
+    'codigo_motivo': 3,
+    'motivo': 'ALTERAÇÃO DE VENCIMENTO',
+    'justificativa': 'Fornecedor aceitou pagar no fim do mês',
+    'login_mv': 'RH000001',
+    'usuario_nome': 'Diretora',
+    'situacao': 'gravado_mv',
+    'detalhe': None,
+    'codigo_historico_mv': 900,
+}
+PRORROGACOES_MV = [
+    {
+        'codigo_historico_mv': 900,  # a mesma alteração, gravada no MV
+        'alterado_em': datetime(2026, 12, 23, 10, 15),
+        'vencimento_anterior': date(2026, 12, 20),
+        'vencimento_novo': date(2026, 12, 30),
+        'codigo_motivo': 3,
+        'motivo': 'ALTERAÇÃO DE VENCIMENTO',
+        'justificativa': 'Fornecedor aceitou',
+        'login_mv': 'RH000001',
+        'usuario_nome': 'USUARIO FICTICIO',
+    },
+    {
+        'codigo_historico_mv': 800,
+        'alterado_em': datetime(2026, 11, 5),
+        'vencimento_anterior': date(2026, 11, 10),
+        'vencimento_novo': date(2026, 12, 20),
+        'codigo_motivo': 1,
+        'motivo': 'FERIADO',
+        'justificativa': None,
+        'login_mv': 'RH000002',
+        'usuario_nome': 'OPERADOR FICTICIO',
+    },
+]
+MOTIVOS = [
+    {'codigo': Decimal('1'), 'nome': 'FERIADO'},
+    {'codigo': Decimal('3'), 'nome': 'ALTERAÇÃO DE VENCIMENTO'},
+]
+
+
+def test_juntar_historico_sem_duplicar_o_que_ja_esta_no_mv():
+    historico = dec.juntar_historico([ALTERACAO_RC], PRORROGACOES_MV)
+    assert [h['origem'] for h in historico] == ['receita_certa', 'mv']
+    recente, antiga = historico
+    assert recente['alterado_em'] == '2026-12-23T10:15:00'
+    assert recente['justificativa'].startswith('Fornecedor aceitou pagar')
+    assert recente['usuario_nome'] == 'Diretora'
+    assert antiga == {
+        'origem': 'mv',
+        'alterado_em': '2026-11-05T00:00:00',
+        'vencimento_anterior': '2026-11-10',
+        'vencimento_novo': '2026-12-20',
+        'codigo_motivo': 1,
+        'motivo': 'FERIADO',
+        'justificativa': None,
+        'login_mv': 'RH000002',
+        'usuario_nome': 'OPERADOR FICTICIO',
+        'situacao': 'gravado_mv',
+        'detalhe': None,
+    }
+
+
+def test_historico_de_vencimento_junta_receita_certa_e_mv(monkeypatch):
+    monkeypatch.setattr(dec, 'garantir_tabela', lambda s: None)
+    monkeypatch.setattr(dec, '_ler_alteracoes', lambda s, p: [ALTERACAO_RC])
+    lidos = []
+
+    def historico_mv(oracle, parcela):
+        lidos.append(parcela)
+        return PRORROGACOES_MV
+
+    monkeypatch.setattr(dec, '_ler_historico_mv', historico_mv)
+    monkeypatch.setattr(dec, '_ler_motivos_mv', lambda o: MOTIVOS)
+    resposta = dec.historico_de_vencimento(
+        1, usuario(telas=[dec.TELA_DIRECAO]), Sessao(), None
+    )
+    assert lidos == [1]
+    assert len(resposta['historico']) == 2
+    assert resposta['historico_mv_indisponivel'] is False
+    assert resposta['motivos'] == [
+        {'codigo': 1, 'nome': 'FERIADO'},
+        {'codigo': 3, 'nome': 'ALTERAÇÃO DE VENCIMENTO'},
+    ]
+    # Sem gravação no MV, a tela não oferece a alteração.
+    assert resposta['pode_alterar_vencimento'] is False
+
+
+def test_historico_abre_sem_o_mv(monkeypatch):
+    def falha(*args):
+        raise dec.SQLAlchemyError('ORA-03113')
+
+    monkeypatch.setattr(dec, 'garantir_tabela', lambda s: None)
+    monkeypatch.setattr(dec, '_ler_alteracoes', lambda s, p: [ALTERACAO_RC])
+    monkeypatch.setattr(dec, '_ler_historico_mv', falha)
+    resposta = dec.historico_de_vencimento(
+        1, usuario(telas=['contas_pagar_operacao']), Sessao(), None
+    )
+    assert resposta['historico_mv_indisponivel'] is True
+    assert [h['origem'] for h in resposta['historico']] == ['receita_certa']
+    assert resposta['motivos'] == []
+
+
+def test_historico_le_so_a_parcela_e_so_prorrogacoes_de_pagar():
+    sql = str(dec.SQL_HISTORICO_MV)
+    assert 'h.cd_itcon_pag = :parcela' in sql
+    assert "h.tp_prorrogacao = 'PAG'" in sql
+    assert 'dbasgu.usuarios' in sql
+    assert 'contas_pagar_vencimento_alteracoes' in ' '.join(dec.DDL)
+    assert not any('DELETE' in ddl.upper() for ddl in dec.DDL)

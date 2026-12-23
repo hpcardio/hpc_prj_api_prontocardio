@@ -12,6 +12,10 @@ o devido (títulos que vencem), o decidido e o realizado (baixas do MV).
 - Essencialidade: o nível de criticidade do fornecedor (Operação).
 - Tipo: Acordo (regra do financeiro v2 ou acordo legado do MV), Recorrente
   (versão de recorrentes ativa ou, sem ativa, a última carregada) ou Normal.
+- Histórico de vencimento por título: alterações registradas pelo Receita
+  Certa (Postgres oficial, só acréscimos) e prorrogações do MV
+  (HISTORICO_PRORROGACAO). A alteração do vencimento no MV ainda não grava:
+  depende da captura do "Prorrogar" da M_CENTRAL_PAGAMENTO.
 """
 
 from datetime import date, datetime, timedelta
@@ -65,6 +69,9 @@ TELAS_LEITURA = (
     'contas_pagar_gestao',
     TELA_DIRECAO,
 )
+TABELA_VENCIMENTOS = f'{SCHEMA}.contas_pagar_vencimento_alteracoes'
+# A tela só oferece a alteração quando a gravação no MV existir.
+ALTERAR_VENCIMENTO_HABILITADO = False
 DIAS_MAXIMOS = 62
 MAX_PARCELAS = 500
 ZERO = Decimal('0')
@@ -92,6 +99,27 @@ DDL = (
         ON {TABELA} (codigo_parcela) WHERE cancelado_em IS NULL""",
     f"""CREATE INDEX IF NOT EXISTS ix_cp_decisoes_data
         ON {TABELA} (data_pagamento)""",
+    # Alterações de vencimento pedidas no Receita Certa: só acréscimos.
+    # codigo_historico_mv liga a linha à prorrogação gravada no MV.
+    f"""CREATE TABLE IF NOT EXISTS {TABELA_VENCIMENTOS} (
+        id bigserial PRIMARY KEY,
+        codigo_parcela bigint NOT NULL,
+        codigo_contas_pagar bigint,
+        vencimento_anterior date NOT NULL,
+        vencimento_novo date NOT NULL,
+        codigo_motivo integer NOT NULL,
+        motivo varchar(100),
+        justificativa varchar(2000) NOT NULL,
+        usuario_id integer NOT NULL,
+        usuario_nome varchar(200) NOT NULL,
+        login_mv varchar(30),
+        alterado_em timestamp NOT NULL,
+        situacao varchar(20) NOT NULL,
+        detalhe varchar(500),
+        codigo_historico_mv bigint
+    )""",
+    f"""CREATE INDEX IF NOT EXISTS ix_cp_venc_alteracoes_parcela
+        ON {TABELA_VENCIMENTOS} (codigo_parcela)""",
 )
 
 
@@ -629,6 +657,8 @@ def painel(
         'inicio': inicio.isoformat(),
         'fim': fim.isoformat(),
         'pode_decidir': pode_decidir(usuario),
+        'pode_alterar_vencimento': ALTERAR_VENCIMENTO_HABILITADO
+        and pode_decidir(usuario),
         'resumo': {chave: _texto(valor) for chave, valor in resumo.items()},
         'calendario': [
             {
@@ -646,6 +676,126 @@ def painel(
             for chave in next(iter(calendario.values()))
         },
         'itens': [_serializar_item(item) for item in itens],
+    }
+
+
+# ------------------------------------------------- histórico de vencimento
+
+SQL_HISTORICO_MV = text("""
+SELECT h.cd_historico_prorrogacao AS codigo_historico_mv,
+       h.dt_prorrogacao AS alterado_em,
+       h.dt_vencimento_ant AS vencimento_anterior,
+       h.dt_vencimento_nova AS vencimento_novo,
+       h.cd_motivo_prorrogacao AS codigo_motivo,
+       m.ds_motivo_prorrogacao AS motivo,
+       h.ds_observacao AS justificativa,
+       h.cd_usuario AS login_mv,
+       u.nm_usuario AS usuario_nome
+  FROM dbamv.historico_prorrogacao h
+  LEFT JOIN dbamv.motivo_prorrogacao m
+    ON m.cd_motivo_prorrogacao = h.cd_motivo_prorrogacao
+  LEFT JOIN dbasgu.usuarios u ON u.cd_usuario = h.cd_usuario
+ WHERE h.cd_itcon_pag = :parcela
+   AND h.tp_prorrogacao = 'PAG'
+""")
+
+SQL_MOTIVOS_MV = text("""
+SELECT cd_motivo_prorrogacao AS codigo, ds_motivo_prorrogacao AS nome
+  FROM dbamv.motivo_prorrogacao
+ WHERE tp_motivo = 'P' AND sn_ativo = 'S'
+ ORDER BY cd_motivo_prorrogacao
+""")
+
+
+def _ler_historico_mv(oracle, parcela: int) -> list[dict]:
+    resultado = oracle.execute(SQL_HISTORICO_MV, {'parcela': parcela})
+    return [dict(row) for row in resultado.mappings()]
+
+
+def _ler_motivos_mv(oracle) -> list[dict]:
+    return [dict(row) for row in oracle.execute(SQL_MOTIVOS_MV).mappings()]
+
+
+def _ler_alteracoes(session, parcela: int) -> list[dict]:
+    resultado = session.execute(
+        text(f"""
+        SELECT id, alterado_em, vencimento_anterior, vencimento_novo,
+               codigo_motivo, motivo, justificativa, login_mv, usuario_nome,
+               situacao, detalhe, codigo_historico_mv
+          FROM {TABELA_VENCIMENTOS}
+         WHERE codigo_parcela = :parcela
+        """),
+        {'parcela': parcela},
+    )
+    return [dict(row) for row in resultado.mappings()]
+
+
+def _data_hora(valor):
+    if isinstance(valor, datetime):
+        return valor
+    if isinstance(valor, date):
+        return datetime(valor.year, valor.month, valor.day)
+    return datetime.min
+
+
+def juntar_historico(alteracoes, prorrogacoes_mv) -> list[dict]:
+    """Alterações do Receita Certa e prorrogações do MV, mais recentes antes.
+
+    Uma alteração do Receita Certa já gravada no MV aparece uma vez só (a do
+    Receita Certa, que tem a justificativa completa e o usuário do sistema).
+    """
+    gravadas = {
+        a['codigo_historico_mv']
+        for a in alteracoes
+        if a.get('codigo_historico_mv') is not None
+    }
+    linhas = [{**a, 'origem': 'receita_certa'} for a in alteracoes] + [
+        {**p, 'origem': 'mv', 'situacao': 'gravado_mv'}
+        for p in prorrogacoes_mv
+        if p.get('codigo_historico_mv') not in gravadas
+    ]
+    linhas.sort(key=lambda h: _data_hora(h.get('alterado_em')), reverse=True)
+    campos = (
+        'origem',
+        'alterado_em',
+        'vencimento_anterior',
+        'vencimento_novo',
+        'codigo_motivo',
+        'motivo',
+        'justificativa',
+        'login_mv',
+        'usuario_nome',
+        'situacao',
+        'detalhe',
+    )
+    return [{c: _texto(h.get(c)) for c in campos} for h in linhas]
+
+
+@router.get('/vencimentos/{codigo_parcela}')
+def historico_de_vencimento(
+    codigo_parcela: int,
+    usuario: Leitor,
+    session: SessionPostgres,
+    oracle: SessionOracle,
+):
+    garantir_tabela(session)
+    alteracoes = _ler_alteracoes(session, codigo_parcela)
+    mv_indisponivel = False
+    try:
+        prorrogacoes = _ler_historico_mv(oracle, codigo_parcela)
+        motivos = _ler_motivos_mv(oracle)
+    except SQLAlchemyError:
+        # O histórico do Receita Certa abre mesmo sem o MV; a tela avisa.
+        prorrogacoes, motivos, mv_indisponivel = [], [], True
+    return {
+        'codigo_parcela': codigo_parcela,
+        'historico': juntar_historico(alteracoes, prorrogacoes),
+        'historico_mv_indisponivel': mv_indisponivel,
+        'motivos': [
+            {'codigo': int(m['codigo']), 'nome': m['nome']} for m in motivos
+        ],
+        'pode_alterar_vencimento': ALTERAR_VENCIMENTO_HABILITADO
+        and pode_decidir(usuario),
     }
 
 
