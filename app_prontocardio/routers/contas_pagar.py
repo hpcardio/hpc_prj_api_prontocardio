@@ -166,10 +166,109 @@ def _normalizar_classificacoes(valor: str | None) -> str | None:
 # PREVISAO.CD_ORD_COM). Operacao hides them on request; document provisions
 # ("Geradas pela Previsao") stay.
 PROCESSO_PROVISAO_OC = 'Contas a Pagar de Previsão de Materiais'
-FILTRO_PROVISAO_OC_SQL = (
-    '(:excluir_provisoes_oc = 0'
-    " OR NVL(p.processo_provisao, '-') <> :processo_provisao_oc)"
-)
+# Um vínculo a CD_CON_PAG_PREVISAO não transforma a NF em previsão.
+# Usar a mesma seleção na fila, no resumo e no Excel.
+PREVISOES_SQL = """
+SELECT i.cd_itcon_pag parcela, c.cd_con_pag titulo, i.nr_parcela numero,
+       c.cd_multi_empresa empresa, c.cd_fornecedor codigo,
+       NVL(f.nm_fornecedor, c.ds_fornecedor) fornecedor,
+       c.nr_documento documento, c.ds_con_pag descricao,
+       cl.ds_class_conta_fnfi classe, i.dt_vencimento vencimento,
+       pv.cd_ord_com oc, i.tp_quitacao tipo,
+       i.vl_duplicata - NVL(i.vl_soma_pago,0) - NVL(i.vl_devolucao,0) saldo
+FROM dbamv.itcon_pag i
+JOIN dbamv.con_pag c ON c.cd_con_pag=i.cd_con_pag
+LEFT JOIN dbamv.fornecedor f ON f.cd_fornecedor=c.cd_fornecedor
+LEFT JOIN dbamv.previsao pv ON pv.cd_previsao=c.cd_previsao
+LEFT JOIN dbamv.classificacao_conta_fnfi cl ON cl.cd_class_conta_fnfi=c.cd_class_conta_fnfi
+LEFT JOIN dbamv.tip_doc td ON td.cd_tip_doc=c.cd_tip_doc
+WHERE i.sn_baixada='N'
+AND i.vl_duplicata > NVL(i.vl_soma_pago,0)+NVL(i.vl_devolucao,0)
+AND (i.tp_quitacao='V' OR (
+    i.tp_quitacao IN ('C','P')
+    AND c.cd_con_pag_previsao IS NULL
+    AND (UPPER(td.ds_tip_doc) IN ('PREVISAO','PREVISÃO','PROVISAO','PROVISÃO')
+         OR REGEXP_LIKE(UPPER(TRIM(c.ds_con_pag)),
+             '^((CONTA DE|VLR REF[.]?) +)?(PREVIS|PROVIS)(ÃO|AO|ÕES|OES)( |$)'))
+    AND NOT EXISTS (SELECT 1 FROM dbamv.ent_pro ep WHERE ep.cd_con_pag=c.cd_con_pag)
+    AND NOT EXISTS (SELECT 1 FROM dbamv.ent_serv es WHERE es.cd_con_pag=c.cd_con_pag)
+))
+"""
+FILTRO_PROVISAO_OC_SQL = f"""
+(:excluir_provisoes_oc = 0 OR (
+ NVL(p.processo_provisao, '-') <> :processo_provisao_oc
+ AND p.codigo_parcela_pk NOT IN (SELECT parcela FROM ({PREVISOES_SQL}))
+))
+"""
+
+
+def _previsoes(
+    oracle,
+    manuais,
+    hoje,
+    empresa,
+    inicio,
+    fim,
+    classe,
+    fornecedores,
+    q,
+    detalhar,
+):
+    itens = []
+    totais = dict.fromkeys(
+        ('anterior', 'futuro', 'sem_data', 'revisao', 'total'), Decimal('0')
+    )
+    classes = set(classe.split('|')) if classe else set()
+    codigos = set(str(v) for v in (fornecedores or '').split(',') if v)
+    vistos = set()
+    for row in read_payables_rows(oracle, text(PREVISOES_SQL), {}):
+        item = dict(row)
+        k = int(item['parcela'])
+        if k in vistos:
+            raise HTTPException(503, 'Previsão repetida na origem.')
+        vistos.add(k)
+        venc = _normalizar_data(item['vencimento'])
+        if empresa and item['empresa'] != empresa:
+            continue
+        if (inicio and (not venc or venc < inicio)) or (
+            fim and (not venc or venc > fim)
+        ):
+            continue
+        if classes and (item['classe'] or 'SEM_CLASSIFICACAO') not in classes:
+            continue
+        if codigos and str(item['codigo']) not in codigos:
+            continue
+        if (
+            q
+            and q.strip().casefold()
+            not in str(item['fornecedor'] or '').casefold()
+        ):
+            continue
+        saldo = _decimal(item['saldo']) - sum(
+            pg['valor_pago']
+            for pg in manuais.get(k, [])
+            if pg.get('codigo_fornecedor') == item['codigo']
+        )
+        if saldo <= 0:
+            continue
+        faixa = (
+            'sem_data' if not venc else 'anterior' if venc < hoje else 'futuro'
+        )
+        totais[faixa] += saldo
+        totais['total'] += saldo
+        if item['tipo'] != 'V':
+            totais['revisao'] += saldo
+        item.update(
+            saldo=_serializar_decimal(saldo),
+            faixa=faixa,
+            vencimento=venc.isoformat() if venc else None,
+        )
+        itens.append(item)
+    return {
+        **{k: _serializar_decimal(v) for k, v in totais.items()},
+        'quantidade': len(itens),
+        'itens': itens if detalhar else [],
+    }
 
 
 def _identidade_fornecedor(row):
@@ -496,6 +595,20 @@ ORACLE_TITULOS_TODOS_QUERY = text(
 ORACLE_PAGAMENTOS_TODOS_QUERY = text(
     _pagamentos_de_todos(ORACLE_TITULOS_QUERY.text)
 )
+# Decisões: conservar todo o valor honrado no saldo, mas datar no
+# realizado apenas as baixas financeiras. A prestação de contas (6)
+# compensa o adiantamento anterior. Devoluções (7) sem caixa ou banco
+# também não representam novo desembolso.
+PAGAMENTOS_DECISOES_QUERY = text(
+    _trocar(
+        ORACLE_PAGAMENTOS_TODOS_QUERY.text,
+        'MAX(pc.dt_pagamento) AS data_pagamento',
+        """MAX(CASE WHEN pc.tp_pagamento = '6'
+                     OR (pc.tp_pagamento = '7' AND pc.cd_con_cor IS NULL
+                         AND pc.cd_caixa IS NULL)
+                  THEN NULL ELSE pc.dt_pagamento END) AS data_pagamento""",
+    )
+)
 ORACLE_ACORDOS_TODOS_QUERY = text(f"""
 WITH {ACORDOS_CTE}
 SELECT NVL(a.cd_itcon_pag, ht.cd_itcon_pag) AS cd_itcon_pag,
@@ -708,7 +821,9 @@ def _linhas_fornecedores_em_partes(session: Session, parametros: dict):
     return linhas
 
 
-def _ler_titulos_todos(session: Session, filtros: dict) -> list[dict]:
+def _ler_titulos_todos(
+    session: Session, filtros: dict, *, para_decisoes: bool = False
+) -> list[dict]:
     """Linhas de ORACLE_TITULOS_QUERY para todos os fornecedores."""
 
     def ler(consulta, parametros):
@@ -719,9 +834,13 @@ def _ler_titulos_todos(session: Session, filtros: dict) -> list[dict]:
         )
 
     titulos = ler(ORACLE_TITULOS_TODOS_QUERY, filtros)
+    consulta_pg = (
+        PAGAMENTOS_DECISOES_QUERY
+        if para_decisoes
+        else ORACLE_PAGAMENTOS_TODOS_QUERY
+    )
     pagamentos = {
-        row['codigo_parcela_pk']: row
-        for row in ler(ORACLE_PAGAMENTOS_TODOS_QUERY, {})
+        row['codigo_parcela_pk']: row for row in ler(consulta_pg, {})
     }
     acordos = {
         row['cd_itcon_pag']: row for row in ler(ORACLE_ACORDOS_TODOS_QUERY, {})
@@ -1075,6 +1194,8 @@ def _fornecedor_compoe(item, componente, vencidos_dia_anterior):
         'saldo_negociar': 'saldo_negociar',
         'vencidos_sem_acordo': 'valor_vencidos_sem_acordo_v2',
         'acordos': 'valor_acordos_v2',
+        'acordos_vencidos': 'valor_acordos_vencidos_v2',
+        'acordos_a_vencer': 'valor_acordos_a_vencer_v2',
         'demais_a_vencer': 'valor_demais_a_vencer_v2',
     }.get(componente)
     return campo is None or item[campo] > 0
@@ -1105,6 +1226,14 @@ def _titulos_do_componente(titulos, componente, vencidos_dia_anterior):
             vencido(t) and t['data_vencimento'] >= hoje - timedelta(days=6)
         ),
         'saldo_negociar': vencido,
+        'acordos_vencidos': lambda t: (
+            t.get('grupo_financeiro_v2') == 'acordos'
+            and t.get('faixa_vencimento_v2') == 'vencido'
+        ),
+        'acordos_a_vencer': lambda t: (
+            t.get('grupo_financeiro_v2') == 'acordos'
+            and t.get('faixa_vencimento_v2') == 'a_vencer'
+        ),
         # Financeiro v2: o grupo vem do próprio título.
         **{
             grupo: lambda t, grupo=grupo: t.get('grupo_financeiro_v2') == grupo
@@ -1695,12 +1824,15 @@ def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
         'saldo_negociar',
         'vencidos_sem_acordo',
         'acordos',
+        'acordos_vencidos',
+        'acordos_a_vencer',
         'demais_a_vencer',
     ]
     | None = None,
     vencidos_dia_anterior: bool = False,
     excluir_provisoes_oc: bool = False,
     empresa: Annotated[int | None, Query(ge=1)] = None,
+    painel_previsoes: Literal['resumo', 'lista'] | None = None,
     recorrencia: Literal[RECORRENCIAS] = 'todas',
 ):
     classificacao = _normalizar_classificacoes(classificacao)
@@ -1720,6 +1852,25 @@ def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
     pagamentos_por_titulo = _pagamentos_manuais(session)
     # Se o MV falhar, a Operação mostra a última leitura boa com o horário
     # dela (dados_mv_em) em vez de ficar sem dados.
+    provisoes = None
+    if painel_previsoes:
+        provisoes = _previsoes(
+            oracle,
+            pagamentos_por_titulo,
+            _hoje_hospital(),
+            empresa,
+            data_inicio,
+            data_fim,
+            classificacao,
+            fornecedores_ids,
+            q,
+            painel_previsoes == 'lista',
+        )
+        if painel_previsoes == 'lista':
+            return {
+                'provisoes': provisoes,
+                'gerado_em': _hoje_hospital().isoformat(),
+            }
     reserva_usada.set(None)
     fornecedores = _consultar_oracle(
         oracle,
@@ -2099,6 +2250,7 @@ def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
         },
         'historico': historico,
         # Vencidos sem acordos / Acordos: mesma base do resumo acima.
+        'provisoes': provisoes,
         'financeiro_v2': financeiro_v2.resumo(vencidos, _hoje_hospital()),
         'gerado_em': _hoje_hospital().isoformat(),
         # Preenchido só quando o MV falhou e a listagem veio da última

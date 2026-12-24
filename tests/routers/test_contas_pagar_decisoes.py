@@ -212,7 +212,10 @@ def test_painel_de_hoje_tem_pauta_calendario_e_resumo():
     # Mais essencial primeiro; no mesmo fornecedor, o vencimento mais antigo.
     assert [i['codigo_parcela'] for i in itens] == [1, 5, 2]
     assert itens[0]['decisao']['id'] == 7
-    assert calendario[date(2026, 12, 22)]['devido'] == Decimal('40')
+    # Devido = saldo em aberto: o quitado de ontem não soma; o parcial (5)
+    # entra só com o que falta.
+    assert calendario[date(2026, 12, 22)]['devido'] == 0
+    assert calendario[date(2026, 12, 21)]['devido'] == Decimal('30')
     assert calendario[date(2026, 12, 22)]['realizado'] == Decimal('40.00')
     assert calendario[HOJE]['devido'] == Decimal('50')
     assert calendario[HOJE]['decidido'] == Decimal('100')
@@ -386,7 +389,8 @@ def test_painel_serializa_e_informa_permissao(mv, monkeypatch):
     assert resposta['pode_alterar_vencimento'] is False
     assert len(resposta['calendario']) == 7
     assert resposta['resumo']['decidido'] == '100.00'
-    assert resposta['totais_periodo']['devido'] == '230.00'
+    # Saldo em aberto no período: 30 (parcial) + 50 + 80; o quitado não soma.
+    assert resposta['totais_periodo']['devido'] == '160.00'
     assert resposta['itens'][0]['decisao']['situacao'] == 'aguardando'
     assert resposta['itens'][0]['data_vencimento'] == '2026-12-20'
     assert resposta['centros_custo_indisponiveis'] is False

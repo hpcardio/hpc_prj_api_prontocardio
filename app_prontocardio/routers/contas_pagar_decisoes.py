@@ -188,8 +188,10 @@ FILTROS_MV = {
 
 def _linhas_mv(oracle) -> list[dict]:
     return cache_contas_pagar.linhas(
-        chave_da_consulta('decisoes-titulos', FILTROS_MV),
-        lambda: _ler_titulos_todos(oracle, dict(FILTROS_MV)),
+        chave_da_consulta('decisoes-titulos-financeiros-v2', FILTROS_MV),
+        lambda: _ler_titulos_todos(
+            oracle, dict(FILTROS_MV), para_decisoes=True
+        ),
     )
 
 
@@ -485,8 +487,8 @@ def montar_painel(
     }
     for titulo in titulos:
         dia = calendario.get(titulo['data_vencimento'])
-        if dia is not None:
-            dia['devido'] += titulo['valor']
+        if dia is not None and titulo['saldo'] > ZERO:
+            dia['devido'] += titulo['saldo']
             dia['titulos_devidos'] += 1
         for data_pago, valor in titulo['pagos'].items():
             if data_pago in calendario:
@@ -541,7 +543,7 @@ def montar_painel(
         'devido': calendario[data]['devido']
         if data in calendario
         else sum(
-            (t['valor'] for t in titulos if t['data_vencimento'] == data), ZERO
+            (t['saldo'] for t in titulos if t['data_vencimento'] == data), ZERO
         ),
         'em_atraso': sum(
             (
