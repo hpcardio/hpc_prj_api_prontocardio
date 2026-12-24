@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import os
-from datetime import date
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from http import HTTPStatus
 from typing import Annotated
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import text
@@ -21,6 +22,30 @@ UsuarioAtual = Annotated[Usuario, Depends(valida_token_usuario_atual)]
 PROCEDIMENTO_ANGIO_TC = '41001230'
 PRESTADORES_ANGIO_TC = frozenset({245, 356, 895, 1255})
 COMPETENCIA_INICIAL = date(2026, 7, 1)
+FUSO_HOSPITAL = ZoneInfo('America/Fortaleza')
+
+ATENDIMENTOS_CONCLUIDOS_QUERY = text("""
+SELECT a.cd_atendimento,
+       a.cd_paciente,
+       p.nm_paciente,
+       a.dt_alta AS data_encerramento
+  FROM dbamv.atendime a
+  JOIN dbamv.paciente p ON p.cd_paciente = a.cd_paciente
+ WHERE a.dt_alta >= :inicio
+   AND a.dt_alta < :fim
+   AND a.cd_multi_empresa = :empresa
+   AND EXISTS (
+       SELECT 1
+         FROM dbamv.ped_rx pedido
+         JOIN dbamv.itped_rx item ON item.cd_ped_rx = pedido.cd_ped_rx
+         JOIN dbamv.exa_rx exame ON exame.cd_exa_rx = item.cd_exa_rx
+        WHERE pedido.cd_atendimento = a.cd_atendimento
+          AND (item.cd_exa_rx = 14375
+               OR UPPER(exame.ds_exa_rx) LIKE '%ANGIOTOMOGRAFIA CORONARIANA%')
+          AND (item.sn_realizado = 'S' OR item.dt_realizado IS NOT NULL)
+   )
+ ORDER BY a.dt_alta, a.cd_atendimento
+""")
 
 PRESTADOR_POR_CPF_QUERY = text("""
 SELECT cd_prestador, nm_prestador
@@ -201,3 +226,32 @@ def consultar_lancamentos(
     return montar_lancamentos(
         session, competencia, empresa, cpf_prestador
     )
+
+
+@router.get('/atendimentos-concluidos')
+def listar_atendimentos_concluidos(
+    usuario: UsuarioAtual,
+    session: SessionOracle,
+    data_referencia: date | None = None,
+):
+    if usuario.perfil not in {'ti', 'administrador'}:
+        raise HTTPException(
+            status_code=HTTPStatus.FORBIDDEN,
+            detail='Usuário sem acesso aos atendimentos concluídos de AngioTC.',
+        )
+    hoje = datetime.now(FUSO_HOSPITAL).date()
+    dia = data_referencia or hoje - timedelta(days=1)
+    if dia >= hoje:
+        raise HTTPException(
+            status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+            detail='Selecione um dia anterior à data atual.',
+        )
+    itens = session.execute(
+        ATENDIMENTOS_CONCLUIDOS_QUERY,
+        {'inicio': dia, 'fim': dia + timedelta(days=1), 'empresa': 1},
+    ).mappings().all()
+    return {
+        'data_referencia': dia,
+        'total': len(itens),
+        'itens': [dict(item) for item in itens],
+    }
