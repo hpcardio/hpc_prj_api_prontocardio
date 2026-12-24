@@ -126,9 +126,27 @@ DDL = (
 )
 
 
+_ddl_lock = Lock()
+_ddl_aplicado = False
+
+
 def garantir_tabela(session) -> None:
-    for ddl in DDL:
-        session.execute(text(ddl))
+    """Cria as tabelas e índices uma vez por processo.
+
+    O ``CREATE INDEX IF NOT EXISTS`` trava a tabela até o fim da transação:
+    repetido em toda requisição, enfileirava as consultas simultâneas da
+    pauta (7 a 18 s de espera). O commit logo após o DDL libera a trava.
+    """
+    global _ddl_aplicado  # noqa: PLW0603 -- marca de processo
+    if _ddl_aplicado:
+        return
+    with _ddl_lock:
+        if _ddl_aplicado:
+            return
+        for ddl in DDL:
+            session.execute(text(ddl))
+        session.commit()
+        _ddl_aplicado = True
 
 
 def _telas(usuario: Usuario) -> tuple:

@@ -306,6 +306,8 @@ class Sessao:
 
 @pytest.fixture
 def mv(monkeypatch):
+    # Tabelas já criadas: as rotas não repetem o DDL.
+    monkeypatch.setattr(dec, '_ddl_aplicado', True)
     monkeypatch.setattr(dec, '_hoje', lambda: HOJE)
     monkeypatch.setattr(dec, '_agora', lambda: datetime(2026, 12, 23, 9, 30))
     monkeypatch.setattr(dec, '_linhas_mv', lambda oracle: LINHAS)
@@ -570,3 +572,27 @@ def test_historico_le_so_a_parcela_e_so_prorrogacoes_de_pagar():
     assert 'dbasgu.usuarios' in sql
     assert 'contas_pagar_vencimento_alteracoes' in ' '.join(dec.DDL)
     assert not any('DELETE' in ddl.upper() for ddl in dec.DDL)
+
+
+def test_ddl_roda_uma_vez_por_processo_e_libera_a_trava(monkeypatch):
+    monkeypatch.setattr(dec, '_ddl_aplicado', False)
+    sessao = Sessao()
+    dec.garantir_tabela(sessao)
+    assert [sql for sql, _ in sessao.executions] == list(dec.DDL)
+    assert sessao.commits == 1
+    outra = Sessao()
+    dec.garantir_tabela(outra)
+    assert outra.executions == []
+    assert outra.commits == 0
+
+
+def test_ddl_com_erro_tenta_de_novo_na_proxima(monkeypatch):
+    monkeypatch.setattr(dec, '_ddl_aplicado', False)
+
+    class Falha(Sessao):
+        def execute(self, *a, **k):
+            raise RuntimeError('banco indisponível')
+
+    with pytest.raises(RuntimeError):
+        dec.garantir_tabela(Falha())
+    assert dec._ddl_aplicado is False
