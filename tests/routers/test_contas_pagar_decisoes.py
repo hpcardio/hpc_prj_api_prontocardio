@@ -46,8 +46,15 @@ LINHAS = [
         codigo_conta_contabil=Decimal('4101'),
         conta_contabil='SERVICOS DE LAVANDERIA',
     ),
-    # Acordo pela classificação do MV, vence hoje.
-    linha(2, 20, '50', HOJE, classificacao='ACORDO'),
+    # Acordo: classificação ACORDO no MV e vencimento já prorrogado.
+    linha(
+        2,
+        20,
+        '50',
+        HOJE,
+        classificacao='ACORDO',
+        data_alteracao_vencimento=date(2026, 12, 1),
+    ),
     # Recorrente pela versão de recorrentes, vence amanhã.
     linha(3, 30, '80', date(2026, 12, 24)),
     # Quitado ontem: devido e realizado de ontem.
@@ -110,13 +117,45 @@ def test_titulos_tem_tipo_saldo_pagamentos_e_essencialidade():
     assert por_parcela[5]['saldo'] == Decimal('30')
 
 
-def test_acordo_legado_e_pagamento_manual():
-    linhas = [linha(9, 10, '100', HOJE, vencimento_original=date(2026, 1, 5))]
+def test_acordo_exige_classificacao_acordo_e_vencimento_alterado():
+    prorrogado = {'data_alteracao_vencimento': date(2026, 11, 5)}
+    casos = {
+        # Classificação ACORDO + qualquer prorrogação: acordo.
+        1: ({'classificacao': 'ACORDO', **prorrogado}, 'acordo'),
+        2: ({'classificacao': ' acordo ', **prorrogado}, 'acordo'),
+        # Só a classificação, sem prorrogação: não é acordo.
+        3: ({'classificacao': 'ACORDO'}, 'normal'),
+        # CORRENTE EM ACORDO não conta, mesmo prorrogado.
+        4: ({'classificacao': 'CORRENTE EM ACORDO', **prorrogado}, 'normal'),
+        # Prorrogado sem a classificação (antes era acordo legado): não é.
+        5: (
+            {
+                'vencimento_original': date(2026, 1, 5),
+                'data_acordo': date(2026, 2, 1),
+                **prorrogado,
+            },
+            'normal',
+        ),
+        # A observação não entra na regra desta tela.
+        6: ({'observacao': 'ACORDO FIRMADO EM 10/11', **prorrogado}, 'normal'),
+    }
+    linhas = [
+        linha(parcela, 10, '100', HOJE, **campos)
+        for parcela, (campos, _) in casos.items()
+    ]
+    tipos = {
+        t['codigo_parcela']: t['tipo']
+        for t in dec.montar_titulos(linhas, {}, {}, Marcas(), HOJE)
+    }
+    assert tipos == {parcela: tipo for parcela, (_, tipo) in casos.items()}
+
+
+def test_pagamento_manual_abate_o_saldo():
+    linhas = [linha(9, 10, '100', HOJE)]
     manuais = {
         9: [{'codigo_fornecedor': 10, 'valor_pago': Decimal('25')}],
     }
     [titulo] = dec.montar_titulos(linhas, manuais, {}, Marcas(), HOJE)
-    assert titulo['tipo'] == 'acordo'
     assert titulo['saldo'] == Decimal('75')
 
 
