@@ -141,7 +141,7 @@ def test_assinatura_muda_com_o_que_sera_gravado():
     ({'baixa_lancamento': []}, {}, 'CONFIG_FINANC'),
     ({}, {'dt_pagamento': date(2026, 12, 10)}, 'futura'),
     ({}, {'vl_desconto': Decimal('1500')}, 'desconto não pode'),
-    ({}, {'cd_con_pag_esperado': 1}, 'não é do título importado'),
+    ({}, {'cd_con_pag_esperado': 1}, 'não pertence ao título'),
     ({'baixa_parcela': []}, {}, 'não existe mais'),
 ])
 def test_pendencias_impedem_a_baixa(trocas, kwargs, trecho):
@@ -237,24 +237,68 @@ def test_situacao_dos_titulos_conta_quitadas(monkeypatch):
     assert rota.situacao_dos_titulos(None, []) == {}
 
 
-def test_pendentes_filtra_quitadas_e_marca_bloqueio(monkeypatch):
+class OracleFake:
+    """Responde read_payables_rows pelo tipo de consulta e guarda o SQL e os binds."""
+
+    def __init__(self, resumo, ids, linhas):
+        self.resumo, self.ids, self.linhas, self.consultas = resumo, ids, linhas, []
+
+    def __call__(self, oracle, sql, binds):
+        texto = str(sql)
+        self.consultas.append((texto, binds))
+        if 'COUNT(*)' in texto:
+            return [self.resumo]
+        if texto.startswith('SELECT i.cd_itcon_pag AS cd_itcon_pag FROM') or texto.lstrip().startswith('SELECT i.cd_itcon_pag AS cd_itcon_pag\nFROM'):
+            return [{'cd_itcon_pag': i} for i in self.ids]
+        return self.linhas
+
+
+def test_pendentes_lista_todo_o_mv_paginado_no_oracle(monkeypatch):
     monkeypatch.setattr(rota, 'titulos_importados', lambda s: {400001: NOTA})
     monkeypatch.setattr(rota.boletos_rota, '_agora_local', lambda: datetime(2026, 12, 9, 10))
-    linha = {**PARCELA, 'cd_lote_pgto': None, 'cd_lote_remessa': None, 'ultimo_pagamento': None}
-    monkeypatch.setattr(rota, 'parcelas_dos_titulos', lambda o, t: [
-        linha,
-        {**linha, 'cd_itcon_pag': 500002, 'nr_parcela': 2, 'dt_vencimento': datetime(2027, 1, 8), 'cd_lote_pgto': 31},
-        {**linha, 'cd_itcon_pag': 500003, 'nr_parcela': 3, 'tp_quitacao': 'Q'},
-    ])
-    resposta = rota.listar_pendentes(_usuario(), None, None)
-    assert [i['cd_itcon_pag'] for i in resposta['itens']] == [500001, 500002]
-    assert resposta['itens'][0]['dias_para_vencer'] == -1 and resposta['itens'][0]['numero_nfse'] == '123'
-    assert resposta['itens'][1]['pode_baixar'] is False and 'lote de pagamento 31' in resposta['itens'][1]['bloqueio']
-    assert resposta['resumo'] == {'quantidade': 2, 'valor': Decimal('3000.00'), 'vencidas': 1,
-                                  'valor_vencido': Decimal('1500.00'), 'bloqueadas': 1}
-    assert rota.listar_pendentes(_usuario(), None, None, fornecedor='11222333')['resumo']['quantidade'] == 2  # pelo CNPJ
-    assert rota.listar_pendentes(_usuario(), None, None, fornecedor='outra')['resumo']['quantidade'] == 0
-    assert rota.listar_pendentes(_usuario(), None, None, vencimento_ate=date(2026, 12, 31))['resumo']['quantidade'] == 1
+    linha = {**PARCELA, 'cd_lote_pgto': None, 'cd_lote_remessa': None, 'ultimo_pagamento': None, 'cnpj_fornecedor': '11222333000181'}
+    linhas = [linha, {**linha, 'cd_itcon_pag': 600001, 'cd_con_pag': 700001, 'nr_parcela': 2, 'dt_vencimento': datetime(2027, 1, 8),
+                      'cd_lote_pgto': 31, 'nm_fornecedor': 'LABORATORIO EXEMPLO SA'}]
+    fake = OracleFake({'quantidade': 40, 'valor': Decimal('60000'), 'vencidas': 3, 'valor_vencido': Decimal('4500'), 'bloqueadas': 5},
+                      [500001, 600001], linhas)
+    monkeypatch.setattr(rota, 'read_payables_rows', fake)
+    resposta = rota.listar_pendentes(_usuario(), None, None, pagina=2, por_pagina=20)
+    assert [i['cd_itcon_pag'] for i in resposta['itens']] == [500001, 600001]
+    rc, mv = resposta['itens']
+    assert rc['origem'] == 'receita_certa' and rc['numero_nfse'] == '123' and rc['dias_para_vencer'] == -1
+    assert mv['origem'] == 'mv' and mv['numero_nfse'] is None and 'lote de pagamento 31' in mv['bloqueio'] and not mv['pode_baixar']
+    assert resposta['resumo'] == {'quantidade': 40, 'valor': Decimal('60000.00'), 'vencidas': 3,
+                                  'valor_vencido': Decimal('4500.00'), 'bloqueadas': 5}
+    sql_pagina, binds_pagina = fake.consultas[1]
+    assert 'OFFSET :inicio ROWS FETCH NEXT :limite ROWS ONLY' in sql_pagina and binds_pagina['inicio'] == 20
+    assert 'i.cd_itcon_pag IN (500001, 600001)' in fake.consultas[2][0]
+
+    fake.consultas.clear()
+    rota.listar_pendentes(_usuario(), None, None, cd_multi_empresa=2, vencimento_ate=date(2026, 12, 31),
+                          fornecedor='clinica 50%', documento='123', origem='mv')
+    sql, binds = fake.consultas[0]
+    assert binds['empresa'] == 2 and binds['vencimento_ate'] == date(2027, 1, 1)
+    assert binds['fornecedor'] == '%CLINICA 50%' and 'fornecedor_cnpj' not in binds  # curinga digitado é removido
+    assert binds['documento'] == '%123%' and binds['documento_titulo'] == 123
+    assert 'c.cd_con_pag IN (400001)' in sql  # NFS-e 123 do Receita Certa também é encontrada
+    assert '(c.cd_con_pag NOT IN (400001))' in sql  # origem: só lançados direto no MV
+
+    fake.consultas.clear()
+    assert rota.listar_pendentes(_usuario(), None, None, fornecedor='11.222.333')['itens']  # CNPJ
+    assert fake.consultas[0][1]['fornecedor_cnpj'] == '%11222333%'
+
+
+def test_pendentes_origem_receita_certa_sem_importacoes(monkeypatch):
+    monkeypatch.setattr(rota, 'titulos_importados', lambda s: {})
+    monkeypatch.setattr(rota.boletos_rota, '_agora_local', lambda: datetime(2026, 12, 9, 10))
+    monkeypatch.setattr(rota, 'read_payables_rows', lambda *a: pytest.fail('não deveria consultar o MV'))
+    assert rota.listar_pendentes(_usuario(), None, None, origem='receita_certa')['resumo']['quantidade'] == 0
+
+
+def test_lista_de_inteiros_em_blocos():
+    assert rota._lista_inteiros('x', [3, 1, 2]) == '(x IN (1, 2, 3))'
+    grande = rota._lista_inteiros('x', range(1000), negar=True)
+    assert grande.count('NOT IN') == 2 and ' AND ' in grande
 
 
 def test_setor_nao_acessa(monkeypatch):
@@ -299,7 +343,7 @@ def mv(monkeypatch):
         yield Conexao()
 
     monkeypatch.setattr(rota, '_gestor', lambda u: True)
-    monkeypatch.setattr(rota, '_parcela_importada', lambda s, o, p: (dict(PARCELA), NOTA))
+    monkeypatch.setattr(rota, '_parcela', lambda s, o, p: (dict(PARCELA), NOTA))
     monkeypatch.setattr(rota, '_vinculo', lambda s, u: {'cd_usuario_mv': 'RH000001', 'pode_gravar_no_mv': True})
     monkeypatch.setattr(rota.boletos_rota, '_sessao', sessao)
     monkeypatch.setattr(rota.boletos_rota, '_agora_local', lambda: datetime(2026, 12, 9, 10))
@@ -382,15 +426,17 @@ def test_linha_do_extrato_precisa_ser_o_proprio_debito(monkeypatch):
     assert rota._conferir_linha_extrato(S(), rota.BaixaInput(**_dados()), Decimal('1')) == []
 
 
-def test_pesquisa_separa_receita_certa_e_soul_mv(monkeypatch):
+def test_pesquisa_todas_as_baixas_do_mv(monkeypatch):
     monkeypatch.setattr(rota, 'titulos_importados', lambda s: {400001: NOTA})
     monkeypatch.setattr(rota.boletos_rota, '_agora_local', lambda: datetime(2026, 12, 9, 10))
     pagamento = {'cd_pagcon_pag': 97001, 'cd_itcon_pag': 500001, 'cd_con_pag': 400001, 'nr_parcela': 1, 'cd_con_cor': 20,
                  'ds_con_cor': '05 BB', 'ds_pagcon_pag': 'X', 'cd_fornecedor': 9001, 'nm_fornecedor': 'CLINICA EXEMPLO LTDA',
                  'nr_documento': '123', 'cd_multi_empresa': 2, 'cd_mov_concor': 178001, 'dt_pagamento': datetime(2026, 12, 8),
                  'dt_vencimento': datetime(2026, 12, 8), 'vl_pago': Decimal('1500'), 'vl_acrescimo': 0, 'vl_desconto': 0,
-                 'tp_pagamento': '5'}
-    monkeypatch.setattr(rota, 'read_payables_rows', lambda o, sql, p: [pagamento, {**pagamento, 'cd_pagcon_pag': 97002, 'tp_pagamento': '2'}])
+                 'tp_pagamento': '5', 'forma': 'Débito C/C'}
+    outra = {**pagamento, 'cd_pagcon_pag': 97002, 'cd_con_pag': 700001, 'tp_pagamento': 'Q', 'forma': 'Desconto Total no Valor Devido  '}
+    fake = OracleFake({'quantidade': 3826, 'valor': Decimal('900000'), 'receita_certa': 1}, [], [pagamento, outra])
+    monkeypatch.setattr(rota, 'read_payables_rows', fake)
 
     class S:
         def execute(self, sql, params=None):
@@ -401,10 +447,17 @@ def test_pesquisa_separa_receita_certa_e_soul_mv(monkeypatch):
 
     resposta = rota.pesquisar(_usuario(), S(), None)
     assert resposta['desde'] == date(2026, 11, 9)
-    assert resposta['resumo']['receita_certa'] == 1 and resposta['resumo']['soul_mv'] == 1
-    rc = next(i for i in resposta['itens'] if i['origem'] == 'receita_certa')
-    assert rc['cd_usuario_mv'] == 'RH000001' and rc['forma'] == 'Débito em conta'
-    assert [i['cd_pagcon_pag'] for i in rota.pesquisar(_usuario(), S(), None, origem='soul_mv')['itens']] == [97002]
+    assert resposta['resumo'] == {'quantidade': 3826, 'valor': Decimal('900000.00'), 'receita_certa': 1, 'soul_mv': 3825}
+    rc, mv = resposta['itens']
+    assert rc['origem'] == 'receita_certa' and rc['cd_usuario_mv'] == 'RH000001' and rc['forma'] == 'Débito C/C'
+    assert rc['numero_nfse'] == '123' and rc['titulo_receita_certa'] is True
+    assert mv['origem'] == 'soul_mv' and mv['forma'] == 'Desconto Total no Valor Devido' and mv['titulo_receita_certa'] is False
+    assert 'i.cd_con_pag IN' not in fake.consultas[0][0]  # não se limita mais aos títulos do Receita Certa
+
+    fake.consultas.clear()
+    rota.pesquisar(_usuario(), S(), None, origem='soul_mv', cd_con_cor=20, pagina=3, por_pagina=50)
+    sql, binds = fake.consultas[1]
+    assert '(p.cd_pagcon_pag NOT IN (97001))' in sql and binds['conta'] == 20 and binds['inicio'] == 100
     with pytest.raises(HTTPException):
         rota.pesquisar(_usuario(), S(), None, desde=date(2025, 1, 1), ate=date(2026, 12, 9))
 
