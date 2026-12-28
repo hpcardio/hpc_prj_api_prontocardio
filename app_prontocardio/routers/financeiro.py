@@ -4554,6 +4554,9 @@ def _dados_demonstrativo_registros_follow_up(
                 'origem_maida': False,
                 'quantidade_maida': Decimal('0'),
                 'quantidade_maida_completa': True,
+                'quantidade_demonstrativo': Decimal('0'),
+                'quantidade_demonstrativo_completa': True,
+                'linhas_demonstrativo': 0,
                 'competencias': set(),
             },
         )
@@ -4563,6 +4566,14 @@ def _dados_demonstrativo_registros_follow_up(
         item['valor_processado'] += _money(row['valor_processado'])
         item['valor_glosa'] += _money(row['valor_glosa'])
         item['valor_liberado'] += _money(row['valor_liberado'])
+        # Quantidade das mesmas linhas que somam os valores: um lançamento
+        # do MV pode receber várias linhas do demonstrativo (ex.: 4 doses).
+        item['linhas_demonstrativo'] += 1
+        executada = row.get('quantidade_executada')
+        if executada is None or Decimal(str(executada)) <= 0:
+            item['quantidade_demonstrativo_completa'] = False
+        else:
+            item['quantidade_demonstrativo'] += Decimal(str(executada))
         codigo = str(row['codigo_glosa'] or '').strip()
         item['codigo_glosa'] = codigo or item['codigo_glosa']
         if row['origem_maida'] is not None:
@@ -4903,6 +4914,12 @@ def _item_follow_up_glosa(
         and origem.get('quantidade_maida', 0) > 0
     ):
         quantidade = origem['quantidade_maida']
+    elif (
+        origem.get('linhas_demonstrativo', 0) > 1
+        and origem.get('quantidade_demonstrativo_completa')
+        and origem.get('quantidade_demonstrativo', 0) > quantidade
+    ):
+        quantidade = origem['quantidade_demonstrativo']
     valor_processado = _money(origem.get('valor_processado', registro.valor))
     valor_glosa = _money(origem.get('valor_glosa', registro.valor))
     valor_liberado = _money(origem.get('valor_liberado', 0))
