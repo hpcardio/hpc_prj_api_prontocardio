@@ -208,7 +208,8 @@ def test_painel_de_hoje_tem_pauta_calendario_e_resumo():
     calendario, itens, resumo = dec.montar_painel(
         titulos(), decisoes, HOJE, date(2026, 12, 21), date(2026, 12, 27), HOJE
     )
-    # Pauta de hoje: atrasados em aberto, o que vence hoje e o pago hoje.
+    # Pauta de hoje: o que vence hoje, o decidido para hoje (1, atrasado)
+    # e o pago hoje.
     # Mais essencial primeiro; no mesmo fornecedor, o vencimento mais antigo.
     assert [i['codigo_parcela'] for i in itens] == [1, 5, 2]
     assert itens[0]['decisao']['id'] == 7
@@ -223,12 +224,21 @@ def test_painel_de_hoje_tem_pauta_calendario_e_resumo():
     assert calendario[date(2026, 12, 24)]['decidido'] == Decimal('80')
     assert calendario[date(2026, 12, 24)]['decidido_pendente'] == Decimal('80')
     assert resumo['devido'] == Decimal('50')
-    assert resumo['em_atraso'] == Decimal('130')
+    assert 'em_atraso' not in resumo
     assert resumo['decidido'] == Decimal('100')
     assert resumo['decidido_pago'] == 0
     assert resumo['decidido_pendente'] == Decimal('100')
     assert resumo['realizado'] == Decimal('30.00')
     assert resumo['pago_sem_decisao'] == Decimal('30.00')
+
+
+def test_hoje_so_com_os_vencimentos_do_dia_sem_atrasados():
+    _, itens, _ = dec.montar_painel(
+        titulos(), [], HOJE, date(2026, 12, 21), date(2026, 12, 27), HOJE
+    )
+    # 1 está atrasado e sem decisão para hoje: não entra. 5 venceu antes,
+    # mas foi pago hoje; 2 vence hoje.
+    assert [i['codigo_parcela'] for i in itens] == [5, 2]
 
 
 def test_dia_passado_nao_traz_a_pauta_de_atrasados():
@@ -241,7 +251,6 @@ def test_dia_passado_nao_traz_a_pauta_de_atrasados():
         HOJE,
     )
     assert [i['codigo_parcela'] for i in itens] == [4]
-    assert resumo['em_atraso'] == 0
     assert resumo['realizado'] == Decimal('40.00')
 
 
@@ -255,9 +264,8 @@ def test_dia_futuro_traz_so_os_titulos_daquele_dia():
         date(2026, 12, 27),
         HOJE,
     )
-    # Vence amanhã (3) e decidido para amanhã (1); atrasados ficam em hoje.
+    # Vence amanhã (3) e decidido para amanhã (1).
     assert sorted(i['codigo_parcela'] for i in itens) == [1, 3]
-    assert resumo['em_atraso'] == 0
     _, itens, _ = dec.montar_painel(
         titulos(),
         [],
