@@ -988,6 +988,11 @@ def _titulo_da_linha(row) -> dict:
         'data_acordo': _normalizar_data(row.get('data_acordo')),
         'acordo_parcela_nova': bool(row.get('acordo_parcela_nova')),
         **_vencimento_anterior(row),
+        # Qualquer prorrogação no MV, mesmo com o vencimento de volta à data
+        # anterior: é a regra de acordo das Decisões (filtro Tipo).
+        'data_prorrogacao_mv': _normalizar_data(
+            row.get('data_alteracao_vencimento')
+        ),
     }
 
 
@@ -1682,8 +1687,9 @@ def _selecionar_por_titulo(  # noqa: PLR0913, PLR0917
     empresa,
     filtros_titulos,
     busca=None,
+    regra_tipo=None,
 ):
-    """Empresa e recorrência valem por título: os totais dos fornecedores
+    """Empresa, recorrência e tipo valem por título: os totais dos fornecedores
     são recalculados só com os títulos em aberto que passam, antes de
     indicadores, paginação e exportação. O selo sai da base antes do
     filtro. Títulos pagos ficam fora (visão Em aberto); o histórico de
@@ -1717,6 +1723,7 @@ def _selecionar_por_titulo(  # noqa: PLR0913, PLR0917
             or selos.get(titulo['codigo_fornecedor']) == 'Misto'
         )
         and _titulo_combina(titulo, (busca or '').strip().casefold())
+        and (regra_tipo is None or regra_tipo(titulo))
     ]
     agregados = {
         item['codigo_fornecedor']: item
@@ -1737,6 +1744,44 @@ def _selecionar_por_titulo(  # noqa: PLR0913, PLR0917
         'parcelas': {titulo['codigo_parcela'] for titulo in selecionados},
         'selos': selos,
     }
+
+
+TIPOS_TITULO = ('todos', 'acordo', 'recorrente')
+
+
+def _regra_tipo(session, tipo):
+    """Filtro Tipo da Operação, com a regra das Decisões de pagamento.
+
+    Acordo: classificação ACORDO e vencimento já prorrogado no MV.
+    Recorrente: título marcado na versão de recorrentes (a ativa ou, sem
+    ativa, a última carregada), sem ser acordo. Não depende da flag
+    CP_RECORRENTES_HABILITADO, como nas Decisões.
+    """
+    if tipo == 'todos':
+        return None
+    # Import local: contas_pagar_decisoes importa este módulo.
+    from app_prontocardio.routers import (  # noqa: PLC0415
+        contas_pagar_decisoes as decisoes,
+    )
+
+    marcas = decisoes.marcas_recorrentes.obter(session)
+
+    def tipo_do_titulo(titulo):
+        acordo = decisoes.eh_acordo({
+            'classificacao': titulo.get('classificacao'),
+            'data_alteracao_vencimento': titulo.get('data_prorrogacao_mv'),
+        })
+        if acordo:
+            return 'acordo'
+        marca = recorrencia_svc.marca_do_titulo(
+            marcas,
+            titulo.get('cd_multi_empresa'),
+            titulo.get('codigo_contas_pagar'),
+            titulo['codigo_fornecedor'],
+        )
+        return 'recorrente' if marca['recorrente'] else 'normal'
+
+    return lambda titulo: tipo_do_titulo(titulo) == tipo
 
 
 def _marcas_da_requisicao(session, recorrencia):
@@ -1834,10 +1879,14 @@ def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
     empresa: Annotated[int | None, Query(ge=1)] = None,
     painel_previsoes: Literal['resumo', 'lista'] | None = None,
     recorrencia: Literal[RECORRENCIAS] = 'todas',
+    tipo: Literal[TIPOS_TITULO] = 'todos',
 ):
     classificacao = _normalizar_classificacoes(classificacao)
     habilitada, marcas = _marcas_da_requisicao(session, recorrencia)
-    filtro_por_titulo = recorrencia != 'todas' or empresa is not None
+    regra_tipo = _regra_tipo(session, tipo)
+    filtro_por_titulo = (
+        recorrencia != 'todas' or empresa is not None or regra_tipo is not None
+    )
     # No filtro de recorrência a busca vale por título (grupo, número).
     busca_por_titulo = recorrencia != 'todas' and bool((q or '').strip())
     if data_inicio and data_fim and data_inicio > data_fim:
@@ -1952,6 +2001,7 @@ def listar_contas_pagar(  # noqa: PLR0912, PLR0915 - já estava no limite
                 'excluir_provisoes_oc': excluir_provisoes_oc,
             },
             q if busca_por_titulo else None,
+            regra_tipo,
         )
     tratamentos = _tratamentos(session)
 
