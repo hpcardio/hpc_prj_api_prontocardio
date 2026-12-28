@@ -604,3 +604,56 @@ def test_ddl_com_erro_tenta_de_novo_na_proxima(monkeypatch):
     with pytest.raises(RuntimeError):
         dec.garantir_tabela(Falha())
     assert dec._ddl_aplicado is False
+
+
+def test_vencidos_a_decidir_sem_decisao_vigente():
+    # 1 (venc. 20/12, saldo 100) está vencido e sem decisão. O 5 (venc.
+    # 21/12) foi pago em parte hoje: já está na pauta do dia.
+    vencidos = dec.vencidos_a_decidir(titulos(), [], HOJE)
+    assert [t['codigo_parcela'] for t in vencidos] == [1]
+    assert vencidos[0]['vencido_a_decidir'] is True
+    assert vencidos[0]['pago_no_dia'] == 0
+    # Sem o pagamento de hoje, o 5 também vai para os vencidos.
+    lista = titulos()
+    del next(t for t in lista if t['codigo_parcela'] == 5)['pagos'][HOJE]
+    assert [
+        t['codigo_parcela'] for t in dec.vencidos_a_decidir(lista, [], HOJE)
+    ] == [1, 5]
+    # Decidido para hoje ou depois: sai dos vencidos.
+    assert (
+        dec.vencidos_a_decidir(titulos(), [decisao(7, 1, HOJE, '100')], HOJE)
+        == []
+    )
+    # Decisão para um dia que já passou (não paga): volta a decidir.
+    passada = dec.vencidos_a_decidir(
+        titulos(), [decisao(8, 1, date(2026, 12, 22), '100')], HOJE
+    )
+    assert [t['codigo_parcela'] for t in passada] == [1]
+    assert passada[0]['decisao']['id'] == 8
+
+
+def test_painel_traz_vencidos_a_decidir_so_hoje(mv, monkeypatch):
+    monkeypatch.setattr(dec, '_ler_decisoes', lambda s, i, f, p: [])
+    resposta = dec.painel(
+        usuario(telas=['contas_pagar_operacao']), Sessao(), None
+    )
+    [vencido] = resposta['vencidos_a_decidir']
+    assert vencido['codigo_parcela'] == 1
+    assert vencido['vencido_a_decidir'] is True
+    assert vencido['centros_custo'] == [
+        {'codigo': 3, 'nome': 'CENTRO CIRURGICO'},
+        {'codigo': 7, 'nome': 'UTI ADULTO'},
+    ]
+    assert resposta['resumo']['vencidos_a_decidir'] == '100.00'
+    assert resposta['resumo']['vencidos_a_decidir_titulos'] == 1
+    # Não entram na pauta nem nos totais do dia.
+    assert 1 not in {i['codigo_parcela'] for i in resposta['itens']}
+    assert resposta['resumo']['devido'] == '50.00'
+    outro_dia = dec.painel(
+        usuario(telas=['contas_pagar_operacao']),
+        Sessao(),
+        None,
+        data=date(2026, 12, 24),
+    )
+    assert outro_dia['vencidos_a_decidir'] == []
+    assert outro_dia['resumo']['vencidos_a_decidir'] == '0.00'
