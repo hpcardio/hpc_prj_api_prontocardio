@@ -533,15 +533,9 @@ def montar_painel(
             decidido_no_dia
             or titulo['data_vencimento'] == data
             or pago_no_dia > 0
-            # Só a pauta de hoje traz os atrasados em aberto; nos outros
-            # dias ficam só os títulos daquele dia.
-            or (
-                data == hoje
-                and titulo['saldo'] > 0
-                and titulo['data_vencimento'] is not None
-                and titulo['data_vencimento'] < data
-            )
         ):
+            # Cada dia só com os vencimentos do dia (e o que foi decidido ou
+            # pago nele); atrasados não entram na pauta de hoje.
             continue
         itens.append({
             **titulo,
@@ -563,16 +557,6 @@ def montar_painel(
         else sum(
             (t['saldo'] for t in titulos if t['data_vencimento'] == data), ZERO
         ),
-        'em_atraso': sum(
-            (
-                t['saldo']
-                for t in itens
-                if t['data_vencimento'] and t['data_vencimento'] < data
-            ),
-            ZERO,
-        )
-        if data == hoje
-        else ZERO,
         'decidido': sum((d['valor'] for d in decisoes_do_dia), ZERO),
         'decidido_pago': sum((d['pago'] for d in decisoes_do_dia), ZERO),
         'realizado': sum((t['pago_no_dia'] for t in itens), ZERO),
