@@ -4517,6 +4517,7 @@ def _dados_demonstrativo_registros_follow_up(
         text(
             f"""
             SELECT rastreio.registro_glosa_id,
+                   rastreio.id_registro AS id_registro_demonstrativo,
                    rastreio.criterio_correspondencia,
                    demo.documento_maida_id, demo.aba_maida, demo.linha_maida,
                    demo.numero_guia_senha, demo.codigo_servico,
@@ -4554,9 +4555,7 @@ def _dados_demonstrativo_registros_follow_up(
                 'origem_maida': False,
                 'quantidade_maida': Decimal('0'),
                 'quantidade_maida_completa': True,
-                'quantidade_demonstrativo': Decimal('0'),
-                'quantidade_demonstrativo_completa': True,
-                'linhas_demonstrativo': 0,
+                'linhas': [],
                 'competencias': set(),
             },
         )
@@ -4566,14 +4565,19 @@ def _dados_demonstrativo_registros_follow_up(
         item['valor_processado'] += _money(row['valor_processado'])
         item['valor_glosa'] += _money(row['valor_glosa'])
         item['valor_liberado'] += _money(row['valor_liberado'])
-        # Quantidade das mesmas linhas que somam os valores: um lançamento
-        # do MV pode receber várias linhas do demonstrativo (ex.: 4 doses).
-        item['linhas_demonstrativo'] += 1
-        executada = row.get('quantidade_executada')
-        if executada is None or Decimal(str(executada)) <= 0:
-            item['quantidade_demonstrativo_completa'] = False
-        else:
-            item['quantidade_demonstrativo'] += Decimal(str(executada))
+        # Cada linha do demonstrativo (ex.: uma dose por dia) vira uma linha
+        # da Follow-Up; os totais acima continuam somando todas.
+        item['linhas'].append({
+            'id_registro': row.get('id_registro_demonstrativo'),
+            'data_realizacao': row.get('data_realizacao'),
+            'quantidade_executada': row.get('quantidade_executada'),
+            'codigo_glosa': (
+                str(row.get('codigo_glosa') or '').strip() or None
+            ),
+            'valor_processado': _money(row['valor_processado']),
+            'valor_glosa': _money(row['valor_glosa']),
+            'valor_liberado': _money(row['valor_liberado']),
+        })
         codigo = str(row['codigo_glosa'] or '').strip()
         item['codigo_glosa'] = codigo or item['codigo_glosa']
         if row['origem_maida'] is not None:
@@ -4914,12 +4918,6 @@ def _item_follow_up_glosa(
         and origem.get('quantidade_maida', 0) > 0
     ):
         quantidade = origem['quantidade_maida']
-    elif (
-        origem.get('linhas_demonstrativo', 0) > 1
-        and origem.get('quantidade_demonstrativo_completa')
-        and origem.get('quantidade_demonstrativo', 0) > quantidade
-    ):
-        quantidade = origem['quantidade_demonstrativo']
     valor_processado = _money(origem.get('valor_processado', registro.valor))
     valor_glosa = _money(origem.get('valor_glosa', registro.valor))
     valor_liberado = _money(origem.get('valor_liberado', 0))
@@ -4996,6 +4994,150 @@ def _item_follow_up_glosa(
     }
 
 
+def _repartir(total: Decimal, pesos: list[Decimal]) -> list[Decimal]:
+    """Reparte ``total`` em centavos na proporção dos pesos (resto no fim)."""
+    if not pesos:
+        return []
+    soma = sum(pesos, Decimal('0.00'))
+    if soma <= 0:
+        partes = [Decimal('0.00')] * len(pesos)
+    else:
+        partes = [_money(total * peso / soma) for peso in pesos]
+    partes[-1] += _money(total) - sum(partes, Decimal('0.00'))
+    return partes
+
+
+def _itens_por_linha_demonstrativo(
+    item: dict,
+    registros: list[RegistroGlosa],
+    dados_demonstrativo: dict[int, dict],
+    descricoes_tiss: dict[str, str],
+) -> list[dict]:
+    """Uma linha da Follow-Up por linha do demonstrativo (exceto Maida).
+
+    A carga do demonstrativo pode ligar várias linhas (ex.: uma dose por
+    dia, cada uma um lançamento no MV) ao registro de um só lançamento.
+    Cada linha aparece com os próprios valores e com o id da linha
+    (``demonstrativo_id_registro``) para tratar só ela. Tratativa ligada
+    a uma linha fica nela; tratativas antigas, gravadas com o total e sem
+    linha, são repartidas entre as linhas sem tratativa própria na
+    proporção da glosa: os totais do item não mudam.
+    """
+    linhas_por_registro = {
+        registro.id: dados_demonstrativo.get(registro.id, {}).get(
+            'linhas', []
+        )
+        for registro in registros
+    }
+    if any(
+        dados_demonstrativo.get(registro.id, {}).get('origem_maida')
+        for registro in registros
+    ):
+        return [item]
+    linhas = [
+        (registro, linha)
+        for registro in registros
+        for linha in linhas_por_registro[registro.id]
+    ]
+    if len(linhas) <= 1 or any(
+        not linha['id_registro'] for _, linha in linhas
+    ):
+        return [item]
+
+    def tratativa(registro):
+        return (
+            registro.sn_ativo == 'true'
+            and registro.status_tratativa in {'recurso', 'acato'}
+        )
+
+    antigas = [
+        registro
+        for registro in registros
+        if tratativa(registro) and not linhas_por_registro[registro.id]
+    ]
+    sem_tratativa = [
+        indice
+        for indice, (registro, _) in enumerate(linhas)
+        if not tratativa(registro)
+    ]
+    partes = dict(
+        zip(
+            sem_tratativa,
+            _repartir(
+                sum(
+                    (_money(r.valor_recursado) for r in antigas),
+                    Decimal('0.00'),
+                ),
+                [linhas[i][1]['valor_glosa'] for i in sem_tratativa],
+            ),
+            strict=True,
+        )
+    )
+    proprias: dict[int, list[int]] = defaultdict(list)
+    for indice, (registro, _) in enumerate(linhas):
+        if tratativa(registro):
+            proprias[registro.id].append(indice)
+    for registro_id, indices in proprias.items():
+        registro = next(r for r in registros if r.id == registro_id)
+        partes.update(
+            zip(
+                indices,
+                _repartir(
+                    _money(registro.valor_recursado),
+                    [linhas[i][1]['valor_glosa'] for i in indices],
+                ),
+                strict=True,
+            )
+        )
+    recurso_antigo = next(
+        (r for r in reversed(antigas) if r.status_tratativa == 'recurso'),
+        None,
+    )
+    acato_antigo = next(
+        (r for r in reversed(antigas) if r.status_tratativa == 'acato'),
+        None,
+    )
+    resultado = []
+    for indice, (registro, linha) in enumerate(linhas):
+        propria = registro if tratativa(registro) else None
+        quantidade = _money(linha['quantidade_executada'] or 1)
+        if quantidade <= 0:
+            quantidade = Decimal('1.00')
+        tratado = partes.get(indice, Decimal('0.00'))
+        codigo = linha['codigo_glosa'] or item['motivo_glosa_codigo']
+        resultado.append({
+            **item,
+            'demonstrativo_id_registro': linha['id_registro'],
+            'data_realizacao': linha['data_realizacao'],
+            'qt_lancamento': quantidade,
+            'qtd_glosada': quantidade,
+            'vl_total_conta': _money(linha['valor_processado'] / quantidade),
+            'valor_processado': linha['valor_processado'],
+            'valor_glosa': linha['valor_glosa'],
+            'valor_liberado': linha['valor_liberado'],
+            'valor_total_tratado': tratado,
+            'valor_pendente': max(
+                linha['valor_glosa'] - tratado, Decimal('0.00')
+            ),
+            'motivo_glosa_codigo': codigo,
+            'motivo_glosa_descricao': descricoes_tiss.get(
+                codigo, item['motivo_glosa_descricao']
+            ),
+            'registro_recusa': (
+                propria
+                if propria is not None
+                and propria.status_tratativa == 'recurso'
+                else None if propria is not None else recurso_antigo
+            ),
+            'registro_acato': (
+                propria
+                if propria is not None and propria.status_tratativa == 'acato'
+                else None if propria is not None else acato_antigo
+            ),
+        })
+    return resultado
+
+
 def _pacientes_follow_up_glosa(
     registros: list[RegistroGlosa],
     dados_demonstrativo: dict[int, dict],
@@ -5026,12 +5168,18 @@ def _pacientes_follow_up_glosa(
     resultado = []
     for paciente in pacientes.values():
         itens = [
-            _item_follow_up_glosa(
+            linha
+            for registros_item in paciente['itens_por_chave'].values()
+            for linha in _itens_por_linha_demonstrativo(
+                _item_follow_up_glosa(
+                    registros_item,
+                    dados_demonstrativo,
+                    descricoes_tiss,
+                ),
                 registros_item,
                 dados_demonstrativo,
                 descricoes_tiss,
             )
-            for registros_item in paciente['itens_por_chave'].values()
         ]
         resultado.append({
             'codigo_paciente': paciente['codigo_paciente'],
