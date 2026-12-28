@@ -44,6 +44,9 @@ class Settings(BaseSettings):
     # Atalho Recorrentes na Operação (classificação versionada do financeiro).
     # Nasce desligado: liga depois da carga conferida e do aceite.
     CP_RECORRENTES_HABILITADO: bool = False
+    # Alterar vencimento (Prorrogar) no MV pela tela Decisões de pagamento.
+    # Nasce desligado: grava no MV só depois da autorização do financeiro.
+    CP_PRORROGACAO_MV_HABILITADA: bool = False
     CORS_ALLOWED_ORIGINS: str = ''
     SMTP_HOST: str | None = None
     SMTP_PORT: int = 587
