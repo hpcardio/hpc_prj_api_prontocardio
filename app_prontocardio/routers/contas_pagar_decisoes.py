@@ -578,6 +578,43 @@ def montar_painel(
     return calendario, itens, resumo
 
 
+def vencidos_a_decidir(titulos, decisoes, hoje) -> list[dict]:
+    """Vencidos em aberto sem decisão vigente (só na pauta de hoje).
+
+    Ficam fora dos dias da pauta (cada dia só com os seus vencimentos) e
+    dos totais do dia. Decisão para hoje ou depois tira o título daqui; uma
+    decisão para um dia que já passou (não paga) devolve o título. Título
+    com pagamento hoje fica só na pauta do dia (não aparece duas vezes).
+    """
+    decisao_da_parcela = {d['codigo_parcela']: d for d in decisoes}
+    vencidos = []
+    for titulo in titulos:
+        decisao = decisao_da_parcela.get(titulo['codigo_parcela'])
+        if (
+            titulo['saldo'] > 0
+            and titulo['data_vencimento'] is not None
+            and titulo['data_vencimento'] < hoje
+            and (decisao is None or decisao['data_pagamento'] < hoje)
+            # Pago em parte hoje já está na pauta do dia.
+            and titulo['pagos'].get(hoje, ZERO) <= 0
+        ):
+            vencidos.append({
+                **titulo,
+                'pago_no_dia': ZERO,
+                'decisao': decisao,
+                'vencido_a_decidir': True,
+            })
+    vencidos.sort(
+        key=lambda t: (
+            -(t['nivel_criticidade'] or 0),
+            t['nome_fornecedor'].casefold(),
+            t['data_vencimento'],
+            t['codigo_parcela'],
+        )
+    )
+    return vencidos
+
+
 # ---------------------------------------------------------------- saída
 
 
@@ -660,15 +697,21 @@ def painel(
     calendario, itens, resumo = montar_painel(
         titulos, decisoes, data, inicio, fim, hoje
     )
+    vencidos = (
+        vencidos_a_decidir(titulos, decisoes, hoje) if data == hoje else []
+    )
+    resumo['vencidos_a_decidir'] = sum((t['saldo'] for t in vencidos), ZERO)
+    resumo['vencidos_a_decidir_titulos'] = len(vencidos)
     centros_indisponiveis = False
     try:
         centros = centros_de_custo(
-            oracle, [item.get('codigo_contas_pagar') for item in itens]
+            oracle,
+            [item.get('codigo_contas_pagar') for item in [*itens, *vencidos]],
         )
     except SQLAlchemyError:
         # A pauta abre sem o centro de custo; a tela avisa.
         centros, centros_indisponiveis = {}, True
-    for item in itens:
+    for item in [*itens, *vencidos]:
         codigo = _codigo_opcional(item.get('codigo_contas_pagar'))
         item['centros_custo'] = centros.get(codigo, [])
     return {
@@ -697,6 +740,7 @@ def painel(
             for chave in next(iter(calendario.values()))
         },
         'itens': [_serializar_item(item) for item in itens],
+        'vencidos_a_decidir': [_serializar_item(item) for item in vencidos],
     }
 
 
