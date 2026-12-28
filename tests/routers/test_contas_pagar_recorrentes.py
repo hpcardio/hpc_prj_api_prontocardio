@@ -580,3 +580,57 @@ def test_busca_por_grupo_titulo_e_documento_no_filtro(operacao):
     assert list(_por_codigo(_listar(recorrencia='recorrentes', q='g002'))) == [20]
     # Na visão Todas a busca segue por fornecedor.
     assert _listar(q='folha')['fornecedores'] == []
+
+
+# ------------------------------------------------------- filtro Tipo (Operação)
+
+
+@pytest.fixture
+def tipo(operacao, monkeypatch):
+    """Tipo das Decisões: vale com o recurso de recorrentes desligado."""
+    from app_prontocardio.routers import contas_pagar_decisoes as decisoes
+
+    linhas = deepcopy(LINHAS_MV)
+    # 102: ACORDO prorrogado (acordo); 103: ACORDO sem prorrogação (não é).
+    linhas[2]['data_alteracao_vencimento'] = datetime(2026, 11, 20)
+    linhas[4]['classificacao'] = 'ACORDO'
+    # 100 da empresa 2 voltou ao vencimento anterior: ainda conta como
+    # prorrogado, mas é CORRENTE EM ACORDO (não é acordo; segue recorrente).
+    linhas[5].update(
+        classificacao='CORRENTE EM ACORDO',
+        data_alteracao_vencimento=datetime(2026, 11, 20),
+        vencimento_anterior=linhas[5]['data_vencimento'],
+    )
+    titulos = contas_pagar._titulo_da_linha
+    base = [titulos(linha) for linha in linhas]
+    monkeypatch.setattr(contas_pagar, '_consultar_titulos_oracle', lambda *_a, **_k: deepcopy(base))
+    monkeypatch.setattr(contas_pagar, 'recorrencia_habilitada', lambda: False)
+    monkeypatch.setattr(decisoes.marcas_recorrentes, 'obter', lambda s: _marcas())
+    return operacao
+
+
+def test_tipo_acordo_so_com_classificacao_acordo_e_prorrogacao(tipo):
+    resultado = _por_codigo(_listar(tipo='acordo'))
+    assert set(resultado) == {10}
+    assert [t['codigo_contas_pagar'] for t in resultado[10]['titulos']] == [102]
+    assert resultado[10]['saldo_a_pagar'] == '90.00'
+    assert 'snapshot' not in tipo
+
+
+def test_tipo_recorrente_exclui_acordo_e_nao_depende_da_flag(tipo):
+    resultado = _por_codigo(_listar(tipo='recorrente'))
+    assert set(resultado) == {10, 20}
+    assert {t['codigo_contas_pagar'] for t in resultado[10]['titulos']} == {100, 101}
+    assert resultado[10]['saldo_a_pagar'] == '1000.00'
+    assert resultado[20]['saldo_a_pagar'] == '700.00'
+
+
+def test_tipo_todos_nao_le_a_base_inteira(tipo):
+    resultado = _por_codigo(_listar(tipo='todos'))
+    assert resultado[10]['saldo_a_pagar'] == '1130.00'
+    assert 'snapshot' in tipo
+
+
+def test_tipo_combina_com_empresa(tipo):
+    assert set(_por_codigo(_listar(tipo='recorrente', empresa=2))) == {20}
+    assert _listar(tipo='acordo', empresa=2)['fornecedores'] == []
