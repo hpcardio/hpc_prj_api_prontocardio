@@ -498,6 +498,67 @@ def _dias(inicio: date, fim: date):
         dia += timedelta(days=1)
 
 
+FAIXAS_DO_DIA = ('valor', 'devido', 'decidido', 'realizado')
+
+
+def _faixas():
+    return dict.fromkeys(FAIXAS_DO_DIA, ZERO)
+
+
+def distribuir_nos_dias(titulo, decisao) -> dict[date, dict]:
+    """Em que dia cada parte do título entra e em qual faixa.
+
+    Valor do dia = realizado + decidido + devido, sem sobreposição:
+
+    - Com decisão "Pagar": o título vai para o dia da decisão. O que o MV
+      baixou desde a decisão é realizado; o que falta do valor decidido é
+      decidido; o resto do saldo é devido. Baixas anteriores à decisão
+      ficam no dia em que foram feitas.
+    - Sem decisão: cada baixa entra como realizado no dia do pagamento e o
+      saldo em aberto entra como devido no dia do vencimento.
+
+    Cada parte leva a marca ``decidida`` (vem da decisão) para separar o
+    "pago sem decisão".
+    """
+    dias: dict[date, dict] = {}
+
+    def somar(dia, faixa, valor, decidida=False):
+        if dia is None or valor <= ZERO:
+            return
+        parte = dias.setdefault(dia, {**_faixas(), 'pago_decidido': ZERO})
+        parte[faixa] += valor
+        parte['valor'] += valor
+        if decidida and faixa == 'realizado':
+            parte['pago_decidido'] += valor
+
+    pagos = titulo['pagos'] if titulo is not None else {}
+    saldo = titulo['saldo'] if titulo is not None else None
+    if decisao is None:
+        for dia, valor in pagos.items():
+            somar(dia, 'realizado', valor)
+        if saldo is not None:
+            somar(titulo['data_vencimento'], 'devido', saldo)
+        return dias
+    desde = decisao['decidido_em']
+    desde = desde.date() if isinstance(desde, datetime) else desde
+    for dia, valor in pagos.items():
+        if dia < desde:
+            somar(dia, 'realizado', valor)
+    dia = decisao['data_pagamento']
+    realizado = max(
+        sum((v for d, v in pagos.items() if d >= desde), ZERO),
+        decisao.get('pago') or ZERO,
+    )
+    decidido = max(decisao['valor'] - realizado, ZERO)
+    if saldo is not None:
+        decidido = min(decidido, max(saldo, ZERO))
+    somar(dia, 'realizado', realizado, decidida=True)
+    somar(dia, 'decidido', decidido, decidida=True)
+    if saldo is not None:
+        somar(dia, 'devido', saldo - decidido)
+    return dias
+
+
 def montar_painel(
     titulos, decisoes, data: date, inicio: date, fim: date, hoje
 ):
@@ -512,34 +573,45 @@ def montar_painel(
 
     calendario = {
         dia: {
-            'devido': ZERO,
-            'decidido': ZERO,
+            **_faixas(),
             'decidido_pago': ZERO,
             'decidido_pendente': ZERO,
-            'realizado': ZERO,
-            'titulos_devidos': 0,
+            'titulos': 0,
             'decisoes': 0,
         }
         for dia in _dias(inicio, fim)
     }
-    for titulo in titulos:
-        dia = calendario.get(titulo['data_vencimento'])
-        if dia is not None and titulo['saldo'] > ZERO:
-            dia['devido'] += titulo['saldo']
-            dia['titulos_devidos'] += 1
-        for data_pago, valor in titulo['pagos'].items():
-            if data_pago in calendario:
-                calendario[data_pago]['realizado'] += valor
-    for decisao in decisoes:
-        dia = calendario.get(decisao['data_pagamento'])
-        if dia is None:
-            continue
-        dia['decisoes'] += 1
-        dia['decidido'] += decisao['valor']
-        dia['decidido_pago'] += decisao['pago']
-        dia['decidido_pendente'] += max(
-            decisao['valor'] - decisao['pago'], ZERO
+    no_dia_da_parcela = {}
+    distribuicoes = [
+        (
+            t['codigo_parcela'],
+            distribuir_nos_dias(
+                t, decisao_da_parcela.get(t['codigo_parcela'])
+            ),
         )
+        for t in titulos
+    ] + [
+        # Decisão de título que saiu do MV: conta só o que foi decidido.
+        (d['codigo_parcela'], distribuir_nos_dias(None, d))
+        for d in decisoes
+        if d['codigo_parcela'] not in por_parcela
+    ]
+    for parcela, dias in distribuicoes:
+        for dia, parte in dias.items():
+            if dia == data:
+                no_dia_da_parcela[parcela] = parte
+            cel = calendario.get(dia)
+            if cel is None:
+                continue
+            for faixa in FAIXAS_DO_DIA:
+                cel[faixa] += parte[faixa]
+            cel['decidido_pago'] += parte['pago_decidido']
+            cel['decidido_pendente'] += parte['decidido']
+            cel['titulos'] += 1
+    for decisao in decisoes:
+        cel = calendario.get(decisao['data_pagamento'])
+        if cel is not None:
+            cel['decisoes'] += 1
 
     itens = []
     for titulo in titulos:
@@ -548,10 +620,12 @@ def montar_painel(
             decisao is not None and decisao['data_pagamento'] == data
         )
         pago_no_dia = titulo['pagos'].get(data, ZERO)
+        no_dia = no_dia_da_parcela.get(titulo['codigo_parcela'])
         if not (
             decidido_no_dia
             or titulo['data_vencimento'] == data
             or pago_no_dia > 0
+            or no_dia is not None
         ):
             # Cada dia só com os vencimentos do dia (e o que foi decidido ou
             # pago nele); atrasados não entram na pauta de hoje.
@@ -560,6 +634,9 @@ def montar_painel(
             **titulo,
             'pago_no_dia': pago_no_dia,
             'decisao': decisao,
+            # Quanto o título soma em cada faixa do dia (zero quando foi
+            # para outro dia).
+            'no_dia': no_dia or {**_faixas(), 'pago_decidido': ZERO},
         })
     itens.sort(
         key=lambda t: (
@@ -570,30 +647,14 @@ def montar_painel(
         )
     )
     decisoes_do_dia = [d for d in decisoes if d['data_pagamento'] == data]
+    partes = list(no_dia_da_parcela.values())
     resumo = {
-        'devido': calendario[data]['devido']
-        if data in calendario
-        else sum(
-            (t['saldo'] for t in titulos if t['data_vencimento'] == data), ZERO
-        ),
-        'decidido': sum((d['valor'] for d in decisoes_do_dia), ZERO),
-        'decidido_pago': sum((d['pago'] for d in decisoes_do_dia), ZERO),
-        'realizado': sum((t['pago_no_dia'] for t in itens), ZERO),
-        'pago_sem_decisao': sum(
-            (
-                t['pago_no_dia']
-                for t in itens
-                if not (
-                    t['decisao'] and t['decisao']['data_pagamento'] == data
-                )
-            ),
-            ZERO,
-        ),
-        'decisoes': len(decisoes_do_dia),
+        faixa: sum((p[faixa] for p in partes), ZERO) for faixa in FAIXAS_DO_DIA
     }
-    resumo['decidido_pendente'] = max(
-        resumo['decidido'] - resumo['decidido_pago'], ZERO
-    )
+    resumo['decidido_pago'] = sum((p['pago_decidido'] for p in partes), ZERO)
+    resumo['decidido_pendente'] = resumo['decidido']
+    resumo['pago_sem_decisao'] = resumo['realizado'] - resumo['decidido_pago']
+    resumo['decisoes'] = len(decisoes_do_dia)
     return calendario, itens, resumo
 
 
@@ -658,9 +719,19 @@ def _serializar_item(item):
         **{
             chave: _texto(valor)
             for chave, valor in item.items()
-            if chave not in {'pagos', 'decisao'}
+            if chave not in {'pagos', 'decisao', 'no_dia'}
         },
         'decisao': _serializar_decisao(item['decisao']),
+        **(
+            {
+                'no_dia': {
+                    chave: _texto(valor)
+                    for chave, valor in item['no_dia'].items()
+                }
+            }
+            if 'no_dia' in item
+            else {}
+        ),
     }
 
 
