@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app_prontocardio.database import get_session_oracle
 from app_prontocardio.models import Usuario
+from app_prontocardio.permissions import TELA_ANGIO_TC_ATENDIMENTOS
 from app_prontocardio.security import valida_token_usuario_atual
 
 router = APIRouter(prefix='/angio-tc', tags=['angio-tc'])
@@ -234,7 +235,10 @@ def listar_atendimentos_concluidos(
     session: SessionOracle,
     data_referencia: date | None = None,
 ):
-    if usuario.perfil not in {'ti', 'administrador'}:
+    if (
+        usuario.perfil not in {'ti', 'administrador'}
+        and TELA_ANGIO_TC_ATENDIMENTOS not in (usuario.telas_permitidas or [])
+    ):
         raise HTTPException(
             status_code=HTTPStatus.FORBIDDEN,
             detail='Usuário sem acesso aos atendimentos concluídos de AngioTC.',

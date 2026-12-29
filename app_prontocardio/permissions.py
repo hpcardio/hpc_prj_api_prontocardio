@@ -1,5 +1,7 @@
 import json
 
+TELA_ANGIO_TC_ATENDIMENTOS = 'angio_tc_atendimentos_concluidos'
+
 TELAS_SISTEMA = (
     'spu_automacao',
     'indicadores',
@@ -29,6 +31,7 @@ TELAS_SISTEMA = (
     'empresas_nfse',
     'financeiro_mv',
     'ecg_worklist',
+    TELA_ANGIO_TC_ATENDIMENTOS,
     'agenda_medica_medico',
     'agenda_medica_atendente',
     'agenda_medica_admin',
@@ -42,6 +45,7 @@ TELAS_SISTEMA = (
 TELAS_RESTRITAS = {
     'spu_automacao',
     'ecg_worklist',
+    TELA_ANGIO_TC_ATENDIMENTOS,
     'financeiro_mv',
     'agenda_medica_medico',
     'agenda_medica_atendente',
