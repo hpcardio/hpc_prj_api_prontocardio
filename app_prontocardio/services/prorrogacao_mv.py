@@ -62,9 +62,8 @@ INSERT INTO dbamv.historico_prorrogacao (
 ) RETURNING cd_historico_prorrogacao INTO :codigo
 """
 
-# Proteção contra erro de digitação (ex.: ano 2028 no lugar de 2026).
+# Para trás, só correção recente (o MV aceita qualquer data).
 DIAS_PARA_TRAS = 31
-DIAS_PARA_FRENTE = 366
 RE_ORA = re.compile(r'ORA-(\d{5}): ?([^\n]*)')
 
 
@@ -98,12 +97,6 @@ def validar_datas(novo: date, hoje: date) -> None:
         raise ProrrogacaoRecusada(
             f'O novo vencimento não pode ser mais de {DIAS_PARA_TRAS} dias '
             'antes de hoje.',
-            HTTPStatus.UNPROCESSABLE_ENTITY,
-        )
-    if novo > hoje + timedelta(days=DIAS_PARA_FRENTE):
-        raise ProrrogacaoRecusada(
-            'O novo vencimento passa de um ano. Confira a data '
-            '(para prazos maiores, use o MV).',
             HTTPStatus.UNPROCESSABLE_ENTITY,
         )
 

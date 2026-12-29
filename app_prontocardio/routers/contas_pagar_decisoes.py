@@ -889,6 +889,32 @@ def _login_mv(session, usuario) -> dict:
     }
 
 
+def refletir_no_cache(parcela: int, novo: date, hoje: date) -> int:
+    """Leva o vencimento gravado no MV às linhas em cache, na hora.
+
+    Sem isso a pauta (cache de 5 min) mostraria a data antiga. A alteração
+    também conta como prorrogação para a regra de Acordo, como no MV.
+    """
+
+    def alterar(linha):
+        codigo = linha.get('codigo_parcela_pk')
+        if codigo is None or 'data_vencimento' not in linha:
+            return None
+        try:
+            if int(codigo) != parcela:
+                return None
+        except (TypeError, ValueError):
+            return None
+        linha['data_vencimento'] = novo
+        if 'data_alteracao_vencimento' in linha:
+            linha['data_alteracao_vencimento'] = (
+                linha['data_alteracao_vencimento'] or hoje
+            )
+        return linha
+
+    return cache_contas_pagar.atualizar_linhas(alterar)
+
+
 class ProrrogacaoInput(BaseModel):
     vencimento_atual: date | None = None
     vencimento_novo: date
@@ -975,6 +1001,7 @@ def alterar_vencimento(
                 f'O MV recusou a alteração; nada foi gravado. {mensagem}',
             ) from exc
 
+    refletir_no_cache(codigo_parcela, gravado['vencimento_novo'], agora.date())
     aviso = None
     try:
         session.execute(
@@ -1011,7 +1038,7 @@ def alterar_vencimento(
         'detail': 'Vencimento alterado no MV: '
         f'{anterior.strftime("%d/%m/%Y") if anterior else "-"} → '
         f'{gravado["vencimento_novo"].strftime("%d/%m/%Y")}. '
-        'A pauta mostra a nova data em até 5 minutos.',
+        'A pauta já mostra a nova data.',
         'aviso': aviso,
         'codigo_parcela': codigo_parcela,
         'codigo_historico_mv': gravado['codigo_historico_mv'],

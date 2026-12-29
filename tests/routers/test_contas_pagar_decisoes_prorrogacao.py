@@ -108,6 +108,16 @@ def ambiente(monkeypatch):
 
     monkeypatch.setattr(dec, '_sessao_mv', sessao_mv)
     monkeypatch.setattr(dec.prorrogacao_mv, 'prorrogar', prorrogar)
+    estado['cache'] = []
+    monkeypatch.setattr(
+        dec,
+        'refletir_no_cache',
+        lambda parcela, novo, hoje: estado['cache'].append((
+            parcela,
+            novo,
+            hoje,
+        )),
+    )
     return estado
 
 
@@ -142,6 +152,9 @@ def test_grava_no_mv_com_login_do_operador_e_registra(ambiente):
     assert resposta['vencimento_novo'] == '2027-01-04'
     assert '02/01/2027 → 04/01/2027' in resposta['detail']
     assert resposta['aviso'] is None
+    # A pauta mostra a nova data na hora (cache atualizado).
+    assert ambiente['cache'] == [(900001, date(2027, 1, 4), AGORA.date())]
+    assert 'já mostra a nova data' in resposta['detail']
 
 
 def test_desligado_e_sem_login_mv_nao_chamam_o_mv(ambiente):
@@ -171,6 +184,7 @@ def test_recusa_do_mv_desfaz_e_nao_registra(ambiente):
     assert ambiente['conexao'].rollbacks == 1
     assert ambiente['conexao'].commits == 0
     assert sessao.executions == []
+    assert ambiente['cache'] == []
 
 
 def test_erro_oracle_desfaz_com_mensagem_sem_sql(ambiente):
@@ -222,3 +236,34 @@ def test_historico_informa_login_mv_e_flag(monkeypatch):
     # Basta o acesso à tela (como no MV); a direção não precisa aprovar.
     assert resposta['pode_alterar_vencimento'] is True
     assert resposta['login_mv'] == {'pode_gravar': True, 'login': 'OPERADOR1'}
+
+
+def test_refletir_no_cache_muda_so_a_parcela_gravada(monkeypatch):
+    cache = dec.cache_contas_pagar
+    cache.limpar()
+    chave = ('teste-prorrogacao', ())
+    linhas = [
+        {
+            'codigo_parcela_pk': 900001,
+            'data_vencimento': date(2027, 1, 1),
+            'data_alteracao_vencimento': None,
+        },
+        {
+            'codigo_parcela_pk': 900002,
+            'data_vencimento': date(2027, 1, 1),
+            'data_alteracao_vencimento': None,
+        },
+        {'outra_consulta': 1},
+    ]
+    cache.linhas(chave, lambda: linhas)
+    mudadas = dec.refletir_no_cache(
+        900001, date(2028, 1, 4), date(2026, 12, 29)
+    )
+    assert mudadas == 1
+    lidas = cache.linhas(chave, lambda: pytest.fail('não deve reler o MV'))
+    assert lidas[0]['data_vencimento'] == date(2028, 1, 4)
+    # Conta como prorrogação para a regra de Acordo, como no MV.
+    assert lidas[0]['data_alteracao_vencimento'] == date(2026, 12, 29)
+    assert lidas[1]['data_vencimento'] == date(2027, 1, 1)
+    assert lidas[2] == {'outra_consulta': 1}
+    cache.limpar()
