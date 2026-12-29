@@ -6,7 +6,8 @@ A direção financeira marca, título a título, o que deve ser pago em cada dia
 o devido (títulos que vencem), o decidido e o realizado (baixas do MV).
 
 - Leitura do MV: títulos, pagamentos e acordos lidos em partes
-  (``_ler_titulos_todos``), guardados em cache curto. Nada é gravado no MV.
+  (``_ler_titulos_todos``), guardados em cache curto. Só a alteração de
+  vencimento grava no MV.
 - Decisões: PostgreSQL oficial, só acréscimos. Desfazer ou trocar a data
   cancela a decisão anterior (com quem e quando) e nunca apaga a linha.
 - Essencialidade: o nível de criticidade do fornecedor (Operação).
@@ -17,10 +18,13 @@ o devido (títulos que vencem), o decidido e o realizado (baixas do MV).
   as outras telas seguem a regra do financeiro v2.
 - Histórico de vencimento por título: alterações registradas pelo Receita
   Certa (Postgres oficial, só acréscimos) e prorrogações do MV
-  (HISTORICO_PRORROGACAO). A alteração do vencimento no MV ainda não grava:
-  depende da captura do "Prorrogar" da M_CENTRAL_PAGAMENTO.
+  (HISTORICO_PRORROGACAO).
+- Alterar vencimento: grava no MV como o "Prorrogar" da Central de
+  Pagamento (``services.prorrogacao_mv``), com o login MV do operador, e
+  registra no Receita Certa. Atrás de CP_PRORROGACAO_MV_HABILITADA.
 """
 
+import logging
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from http import HTTPStatus
@@ -51,12 +55,20 @@ from app_prontocardio.routers.contas_pagar import (
     _serializar_decimal,
     _tratamentos,
 )
-from app_prontocardio.services import financeiro_v2
+from app_prontocardio.routers.mv_identidade import (
+    Config,
+    _vinculo,
+    configuracao,
+)
+from app_prontocardio.services import financeiro_v2, prorrogacao_mv
+from app_prontocardio.services import mv_identidade as mv
 from app_prontocardio.services import recorrencia as recorrencia_svc
 from app_prontocardio.services.cache_mv import (
     cache_contas_pagar,
     chave_da_consulta,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix='/app_glosas/financeiro/contas-a-pagar/decisoes',
@@ -74,7 +86,6 @@ TELAS_LEITURA = (
 )
 TABELA_VENCIMENTOS = f'{SCHEMA}.contas_pagar_vencimento_alteracoes'
 # A tela só oferece a alteração quando a gravação no MV existir.
-ALTERAR_VENCIMENTO_HABILITADO = False
 DIAS_MAXIMOS = 62
 MAX_PARCELAS = 500
 ZERO = Decimal('0')
@@ -180,6 +191,11 @@ def direcao(usuario: UsuarioAtual) -> Usuario:
 
 Leitor = Annotated[Usuario, Depends(leitor)]
 Direcao = Annotated[Usuario, Depends(direcao)]
+
+
+def prorrogacao_habilitada() -> bool:
+    """Alterar vencimento no MV ligado (CP_PRORROGACAO_MV_HABILITADA)."""
+    return bool(configuracao().CP_PRORROGACAO_MV_HABILITADA)
 
 
 def _hoje() -> date:
@@ -721,8 +737,7 @@ def painel(
         'inicio': inicio.isoformat(),
         'fim': fim.isoformat(),
         'pode_decidir': pode_decidir(usuario),
-        'pode_alterar_vencimento': ALTERAR_VENCIMENTO_HABILITADO
-        and pode_decidir(usuario),
+        'pode_alterar_vencimento': prorrogacao_habilitada(),
         'resumo': {chave: _texto(valor) for chave, valor in resumo.items()},
         'calendario': [
             {
@@ -859,8 +874,150 @@ def historico_de_vencimento(
         'motivos': [
             {'codigo': int(m['codigo']), 'nome': m['nome']} for m in motivos
         ],
-        'pode_alterar_vencimento': ALTERAR_VENCIMENTO_HABILITADO
-        and pode_decidir(usuario),
+        # Como no MV: quem tem acesso à tela altera, com o próprio login MV
+        # (a direção não precisa aprovar).
+        'pode_alterar_vencimento': prorrogacao_habilitada(),
+        'login_mv': _login_mv(session, usuario),
+    }
+
+
+def _login_mv(session, usuario) -> dict:
+    vinculo = _vinculo(session, usuario.id)
+    return {
+        'pode_gravar': bool(vinculo['pode_gravar_no_mv']),
+        'login': vinculo.get('cd_usuario_mv'),
+    }
+
+
+class ProrrogacaoInput(BaseModel):
+    vencimento_atual: date | None = None
+    vencimento_novo: date
+    codigo_motivo: int = Field(gt=0)
+    justificativa: str = Field(min_length=10, max_length=2000)
+
+
+def _sessao_mv(vinculo: dict, usuario, config):
+    return mv.sessao_mv(
+        vinculo['cd_usuario_mv'],
+        proxy_user=config.MV_PROXY_USER,
+        proxy_password=config.MV_PROXY_PASSWORD,
+        dsn=mv.dsn_do_oracle(config.ORACLE_DATABASE_URL),
+        usuario_id=usuario.id,
+    )
+
+
+SQL_REGISTRAR_ALTERACAO = text(f"""
+INSERT INTO {TABELA_VENCIMENTOS} (
+    codigo_parcela, codigo_contas_pagar, vencimento_anterior,
+    vencimento_novo, codigo_motivo, motivo, justificativa, usuario_id,
+    usuario_nome, login_mv, alterado_em, situacao, detalhe,
+    codigo_historico_mv
+) VALUES (
+    :parcela, :contas_pagar, :anterior, :novo, :codigo_motivo, :motivo,
+    :justificativa, :usuario_id, :usuario_nome, :login, :agora,
+    'gravado_mv', NULL, :codigo_historico_mv
+)
+""")
+
+
+@router.post('/vencimentos/{codigo_parcela}')
+def alterar_vencimento(
+    codigo_parcela: int,
+    payload: ProrrogacaoInput,
+    usuario: Leitor,
+    session: SessionPostgres,
+    config: Config,
+):
+    """Altera o vencimento no MV (Prorrogar) com o login MV do operador.
+
+    Uma transação no MV: trava a parcela, confere motivo e impostos, muda o
+    vencimento e grava HISTORICO_PRORROGACAO. Qualquer erro desfaz tudo.
+    """
+    if not config.CP_PRORROGACAO_MV_HABILITADA:
+        raise HTTPException(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            'A alteração de vencimento no MV está desligada.',
+        )
+    vinculo = _vinculo(session, usuario.id)
+    if not vinculo['pode_gravar_no_mv']:
+        raise HTTPException(
+            HTTPStatus.PRECONDITION_FAILED, 'Entre com o seu login MV antes.'
+        )
+    garantir_tabela(session)
+    justificativa = payload.justificativa.strip()
+    agora = _agora()
+    with _sessao_mv(vinculo, usuario, config) as conexao:
+        try:
+            gravado = prorrogacao_mv.prorrogar(
+                conexao.cursor(),
+                parcela=codigo_parcela,
+                vencimento_atual=payload.vencimento_atual,
+                vencimento_novo=payload.vencimento_novo,
+                codigo_motivo=payload.codigo_motivo,
+                observacao=justificativa,
+                login_mv=vinculo['cd_usuario_mv'],
+                agora=agora,
+            )
+            conexao.commit()
+        except prorrogacao_mv.ProrrogacaoRecusada as exc:
+            conexao.rollback()
+            raise HTTPException(exc.status, exc.mensagem) from exc
+        except Exception as exc:
+            conexao.rollback()
+            _, mensagem = prorrogacao_mv.erro_oracle(exc)
+            logger.warning(
+                'Prorrogação da parcela %s desfeita: %s',
+                codigo_parcela,
+                mensagem,
+            )
+            raise HTTPException(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                f'O MV recusou a alteração; nada foi gravado. {mensagem}',
+            ) from exc
+
+    aviso = None
+    try:
+        session.execute(
+            SQL_REGISTRAR_ALTERACAO,
+            {
+                'parcela': codigo_parcela,
+                'contas_pagar': gravado['codigo_contas_pagar'],
+                'anterior': gravado['vencimento_anterior'],
+                'novo': gravado['vencimento_novo'],
+                'codigo_motivo': payload.codigo_motivo,
+                'motivo': (gravado['motivo'] or '')[:100] or None,
+                'justificativa': justificativa,
+                'usuario_id': usuario.id,
+                'usuario_nome': usuario.nome[:200],
+                'login': vinculo['cd_usuario_mv'],
+                'agora': agora,
+                'codigo_historico_mv': gravado['codigo_historico_mv'],
+            },
+        )
+        session.commit()
+    except SQLAlchemyError:
+        # O MV já gravou (vale o histórico do MV); só o registro local falhou.
+        session.rollback()
+        logger.exception(
+            'Prorrogação %s gravada no MV sem registro no Receita Certa',
+            gravado['codigo_historico_mv'],
+        )
+        aviso = (
+            'Gravado no MV, mas o registro no Receita Certa falhou; '
+            'o histórico mostra a prorrogação do MV.'
+        )
+    anterior = gravado['vencimento_anterior']
+    return {
+        'detail': 'Vencimento alterado no MV: '
+        f'{anterior.strftime("%d/%m/%Y") if anterior else "-"} → '
+        f'{gravado["vencimento_novo"].strftime("%d/%m/%Y")}. '
+        'A pauta mostra a nova data em até 5 minutos.',
+        'aviso': aviso,
+        'codigo_parcela': codigo_parcela,
+        'codigo_historico_mv': gravado['codigo_historico_mv'],
+        'vencimento_anterior': _texto(anterior),
+        'vencimento_novo': _texto(gravado['vencimento_novo']),
+        'login_mv': vinculo['cd_usuario_mv'],
     }
 
 

@@ -312,6 +312,17 @@ class Sessao:
         self.commits += 1
 
 
+@pytest.fixture(autouse=True)
+def sem_login_mv(monkeypatch):
+    # Vínculo MV e flag fora do banco: sem login MV, gravação desligada.
+    monkeypatch.setattr(
+        dec,
+        '_vinculo',
+        lambda s, u: {'cd_usuario_mv': None, 'pode_gravar_no_mv': False},
+    )
+    monkeypatch.setattr(dec, 'prorrogacao_habilitada', lambda: False)
+
+
 @pytest.fixture
 def mv(monkeypatch):
     # Tabelas já criadas: as rotas não repetem o DDL.
@@ -556,6 +567,7 @@ def test_historico_de_vencimento_junta_receita_certa_e_mv(monkeypatch):
     ]
     # Sem gravação no MV, a tela não oferece a alteração.
     assert resposta['pode_alterar_vencimento'] is False
+    assert resposta['login_mv'] == {'pode_gravar': False, 'login': None}
 
 
 def test_historico_abre_sem_o_mv(monkeypatch):
