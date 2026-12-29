@@ -215,20 +215,21 @@ def test_painel_de_hoje_tem_pauta_calendario_e_resumo():
     # Mais essencial primeiro; no mesmo fornecedor, o vencimento mais antigo.
     assert [i['codigo_parcela'] for i in itens] == [1, 5, 2]
     assert itens[0]['decisao']['id'] == 7
-    # Valor do dia = títulos que vencem no dia, só pelo vencimento.
-    # 21: o parcial (5) vence nele; devido é o saldo, a baixa foi hoje.
+    # Valor do dia = devido + decidido + o pago dos títulos do dia.
+    # 21: o parcial (5) vence nele: saldo devido + a baixa de hoje.
     assert faixas(calendario[date(2026, 12, 21)]) == ('60', '30', '0', '0')
     # 22: quitado no dia (4).
     assert faixas(calendario[date(2026, 12, 22)]) == ('40', '0', '0', '40')
-    # Hoje: só o 2 vence (50). O 1 decidido para hoje (100, atrasado) e a
-    # baixa de hoje do 5 (30, sem decisão) não entram no valor do dia.
-    assert faixas(calendario[HOJE]) == ('50', '50', '100', '30')
+    # Hoje: 2 vence (devido 50) e 1 decidido para hoje (100, atrasado).
+    # A baixa de hoje do 5 (30, sem decisão) é realizado de hoje, mas
+    # soma no valor do dia 21 (vencimento).
+    assert faixas(calendario[HOJE]) == ('150', '50', '100', '30')
     # 24: o 3 foi decidido, sai do devido.
     assert faixas(calendario[date(2026, 12, 24)]) == ('80', '0', '80', '0')
     assert calendario[date(2026, 12, 24)]['decidido_pendente'] == Decimal('80')
     assert calendario[HOJE]['titulos'] == 3
     assert calendario[HOJE]['decisoes'] == 1
-    assert faixas(resumo) == ('50', '50', '100', '30')
+    assert faixas(resumo) == ('150', '50', '100', '30')
     assert 'em_atraso' not in resumo
     assert resumo['decidido_pago'] == 0
     assert resumo['decidido_pendente'] == Decimal('100')
@@ -257,17 +258,17 @@ def test_decidir_tira_do_devido_e_leva_para_o_dia_da_decisao():
     depois, itens, resumo = dec.montar_painel(
         titulos(), decisoes, HOJE, *semana, HOJE
     )
-    # O 3 continua no valor do dia 24 (vence nele), sem devido.
-    assert faixas(depois[date(2026, 12, 24)]) == ('80', '0', '0', '0')
-    assert faixas(depois[HOJE]) == ('50', '30', '100', '30')
-    assert faixas(resumo) == ('50', '30', '100', '30')
-    # O 3 continua na pauta do dia 24 (vence nele), só no valor.
+    # O 3 sai inteiro do dia 24 (vencimento) para o dia da decisão.
+    assert faixas(depois[date(2026, 12, 24)]) == ('0', '0', '0', '0')
+    assert faixas(depois[HOJE]) == ('130', '30', '100', '30')
+    assert faixas(resumo) == ('130', '30', '100', '30')
+    # O 3 continua na pauta do dia 24 (vence nele), mas sem somar.
     _, itens_24, resumo_24 = dec.montar_painel(
         titulos(), decisoes, date(2026, 12, 24), *semana, HOJE
     )
     assert [i['codigo_parcela'] for i in itens_24] == [3]
-    assert faixas(itens_24[0]['no_dia']) == ('80', '0', '0', '0')
-    assert faixas(resumo_24) == ('80', '0', '0', '0')
+    assert faixas(itens_24[0]['no_dia']) == ('0', '0', '0', '0')
+    assert faixas(resumo_24) == ('0', '0', '0', '0')
 
 
 def test_baixa_depois_da_decisao_vira_realizado_no_dia_da_decisao():
@@ -279,11 +280,11 @@ def test_baixa_depois_da_decisao_vira_realizado_no_dia_da_decisao():
     calendario, _, resumo = dec.montar_painel(
         titulos(), decisoes, date(2026, 12, 22), *semana, HOJE
     )
-    # Valor do dia 22: só o 4 vence nele.
-    assert faixas(calendario[date(2026, 12, 22)]) == ('40', '0', '30', '70')
+    # Dia 22: o 4 (pago, vence nele) + o 5 decidido (30 pagos + 30).
+    assert faixas(calendario[date(2026, 12, 22)]) == ('100', '0', '30', '70')
     assert calendario[date(2026, 12, 22)]['decidido_pago'] == Decimal('30')
-    # No dia 21 (vencimento) só o valor; hoje (baixa) nada.
-    assert faixas(calendario[date(2026, 12, 21)]) == ('60', '0', '0', '0')
+    # Não aparece de novo no dia 21 (vencimento) nem hoje (baixa).
+    assert faixas(calendario[date(2026, 12, 21)]) == ('0', '0', '0', '0')
     assert faixas(calendario[HOJE]) == ('50', '50', '0', '0')
     assert resumo['pago_sem_decisao'] == Decimal('40.00')
     # Baixa anterior à decisão fica no dia em que foi feita.
@@ -291,10 +292,13 @@ def test_baixa_depois_da_decisao_vira_realizado_no_dia_da_decisao():
     calendario, _, _ = dec.montar_painel(
         titulos(), decisoes, HOJE, *semana, HOJE
     )
-    assert faixas(calendario[HOJE]) == ('50', '50', '30', '30')
+    # A baixa de 23/12 (antes da decisão) é realizado de hoje e soma no
+    # valor do dia 21 (vencimento); o decidido soma hoje.
+    assert faixas(calendario[HOJE]) == ('80', '50', '30', '30')
+    assert faixas(calendario[date(2026, 12, 21)]) == ('30', '0', '0', '0')
 
 
-def test_valor_do_dia_so_pelo_vencimento_e_realizado_pela_baixa():
+def test_valor_do_dia_soma_o_pago_do_vencimento_e_realizado_pela_baixa():
     semana = (date(2026, 12, 21), date(2026, 12, 27))
     # Vencido em 17/12 e baixado hoje sem decisão.
     atrasado = linha(
@@ -306,19 +310,62 @@ def test_valor_do_dia_so_pelo_vencimento_e_realizado_pela_baixa():
         valor_honrado_oracle=Decimal('70'),
         pagamentos_mv='2026-12-23=70.00=28=Débito C/C',
     )
+    # Vence em 26/12 e foi antecipado hoje.
+    antecipado = linha(
+        10,
+        40,
+        '20',
+        date(2026, 12, 26),
+        tipo_quitacao='quitado',
+        valor_honrado_oracle=Decimal('20'),
+        pagamentos_mv='2026-12-23=20.00=28=Débito C/C',
+    )
     lista = dec.montar_titulos(
-        [*LINHAS, atrasado], {}, TRATAMENTOS, MARCAS, HOJE
+        [*LINHAS, atrasado, antecipado], {}, TRATAMENTOS, MARCAS, HOJE
     )
     calendario, itens, resumo = dec.montar_painel(
         lista, [], HOJE, *semana, HOJE
     )
-    # O valor do dia não muda; a baixa soma no realizado de hoje.
-    assert faixas(calendario[HOJE]) == ('50', '50', '0', '100')
-    assert faixas(resumo) == ('50', '50', '0', '100')
-    assert resumo['pago_sem_decisao'] == Decimal('100.00')
+    # Realizado de hoje = todas as baixas de hoje (30 + 70 + 20); o valor
+    # do dia só leva o que vence hoje (o 2, em aberto).
+    assert faixas(calendario[HOJE]) == ('50', '50', '0', '120')
+    assert faixas(resumo) == ('50', '50', '0', '120')
+    assert resumo['pago_sem_decisao'] == Decimal('120.00')
+    # O antecipado soma no valor do dia 26 (vencimento).
+    assert faixas(calendario[date(2026, 12, 26)]) == ('20', '0', '0', '0')
     no_dia = {i['codigo_parcela']: i['no_dia'] for i in itens}
     assert faixas(no_dia[9]) == ('0', '0', '0', '70')
+    assert faixas(no_dia[10]) == ('0', '0', '0', '20')
     assert faixas(no_dia[2]) == ('50', '50', '0', '0')
+    # Na pauta do dia 26 o antecipado aparece só no valor.
+    _, itens_26, resumo_26 = dec.montar_painel(
+        lista, [], date(2026, 12, 26), *semana, HOJE
+    )
+    assert [i['codigo_parcela'] for i in itens_26] == [10]
+    assert faixas(resumo_26) == ('20', '0', '0', '0')
+
+
+def test_pago_de_titulo_decidido_continua_no_valor_do_dia_da_decisao():
+    semana = (date(2026, 12, 21), date(2026, 12, 27))
+    # 1 (vence 20/12) decidido ontem para hoje e baixado hoje.
+    pago = [
+        {
+            **LINHAS[0],
+            'tipo_quitacao': 'quitado',
+            'valor_honrado_oracle': Decimal('100'),
+            'pagamentos_mv': '2026-12-23=100.00=28=Débito C/C',
+        },
+        *LINHAS[1:],
+    ]
+    lista = dec.montar_titulos(pago, {}, TRATAMENTOS, MARCAS, HOJE)
+    decisoes = [decisao(1, 1, HOJE, '100', datetime(2026, 12, 22, 8))]
+    antes, _, _ = dec.montar_painel(titulos(), decisoes, HOJE, *semana, HOJE)
+    depois, _, resumo = dec.montar_painel(lista, decisoes, HOJE, *semana, HOJE)
+    # A baixa passa de decidido para realizado; o valor do dia não cai.
+    assert faixas(antes[HOJE]) == ('150', '50', '100', '30')
+    assert faixas(depois[HOJE]) == ('150', '50', '0', '130')
+    assert resumo['decidido_pago'] == Decimal('100.00')
+    assert resumo['pago_sem_decisao'] == Decimal('30.00')
 
 
 def test_decisao_de_titulo_fora_do_mv_conta_como_decidido():
@@ -326,8 +373,7 @@ def test_decisao_de_titulo_fora_do_mv_conta_como_decidido():
     calendario, _, _ = dec.montar_painel(
         titulos(), [decisao(1, 99, HOJE, '15')], HOJE, *semana, HOJE
     )
-    # Sem título no MV não há vencimento: não soma no valor do dia.
-    assert faixas(calendario[HOJE]) == ('50', '50', '15', '30')
+    assert faixas(calendario[HOJE]) == ('65', '50', '15', '30')
 
 
 def test_hoje_so_com_os_vencimentos_do_dia_sem_atrasados():
@@ -510,11 +556,11 @@ def test_painel_serializa_e_informa_permissao(mv, monkeypatch):
     assert resposta['resumo']['decidido'] == '100.00'
     # Saldo em aberto no período: 30 (parcial) + 50 + 80; o quitado não soma.
     assert resposta['totais_periodo']['devido'] == '160.00'
-    # Valor na semana: vencimentos 60 + 40 + 50 + 80 (o 1 vence em 20/12).
-    assert resposta['totais_periodo']['valor'] == '230.00'
-    assert resposta['resumo']['valor'] == '50.00'
+    # Valor na semana: 60 (21) + 40 (22) + 150 (hoje) + 80 (24).
+    assert resposta['totais_periodo']['valor'] == '330.00'
+    assert resposta['resumo']['valor'] == '150.00'
     assert resposta['itens'][0]['no_dia'] == {
-        'valor': '0.00',
+        'valor': '100.00',
         'devido': '0.00',
         'decidido': '100.00',
         'realizado': '0.00',

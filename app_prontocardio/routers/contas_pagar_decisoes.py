@@ -499,6 +499,8 @@ def _dias(inicio: date, fim: date):
 
 
 FAIXAS_DO_DIA = ('valor', 'devido', 'decidido', 'realizado')
+# Título sem vencimento: a baixa não soma no valor de nenhum dia.
+_SEM_VENCIMENTO = object()
 
 
 def _faixas():
@@ -508,37 +510,47 @@ def _faixas():
 def distribuir_nos_dias(titulo, decisao) -> dict[date, dict]:
     """Em que dia cada parte do título entra e em qual faixa.
 
-    Valor do dia = valor dos títulos que vencem no dia, só pelo
-    vencimento (mesmo pago ou decidido em outro dia). Devido, decidido e
-    realizado não se sobrepõem:
+    Devido, decidido e realizado não se sobrepõem. Realizado = baixas
+    feitas no dia. Valor do dia = devido + decidido + o pago dos títulos
+    do dia (a baixa, em qualquer data, de título que vence no dia ou que
+    foi decidido para o dia):
 
     - Com decisão "Pagar": o título vai para o dia da decisão. O que o MV
       baixou desde a decisão é realizado; o que falta do valor decidido é
       decidido; o resto do saldo é devido. Baixas anteriores à decisão
-      ficam no dia em que foram feitas.
-    - Sem decisão: cada baixa entra como realizado no dia do pagamento e o
-      saldo em aberto entra como devido no dia do vencimento.
+      ficam como realizado no dia em que foram feitas e somam no valor do
+      dia do vencimento.
+    - Sem decisão: cada baixa entra como realizado no dia do pagamento e
+      soma no valor do dia do vencimento; o saldo em aberto entra como
+      devido no dia do vencimento.
 
     Cada parte leva a marca ``decidida`` (vem da decisão) para separar o
     "pago sem decisão".
     """
     dias: dict[date, dict] = {}
 
-    def somar(dia, faixa, valor, decidida=False):
+    def parte_do(dia):
+        return dias.setdefault(dia, {**_faixas(), 'pago_decidido': ZERO})
+
+    def somar(dia, faixa, valor, decidida=False, valor_em=None):
         if dia is None or valor <= ZERO:
             return
-        parte = dias.setdefault(dia, {**_faixas(), 'pago_decidido': ZERO})
+        parte = parte_do(dia)
         parte[faixa] += valor
         if decidida and faixa == 'realizado':
             parte['pago_decidido'] += valor
+        valor_em = dia if valor_em is None else valor_em
+        if valor_em is not _SEM_VENCIMENTO:
+            parte_do(valor_em)['valor'] += valor
 
     pagos = titulo['pagos'] if titulo is not None else {}
     saldo = titulo['saldo'] if titulo is not None else None
-    if titulo is not None:
-        somar(titulo['data_vencimento'], 'valor', titulo['valor'])
+    vencimento = _SEM_VENCIMENTO
+    if titulo is not None and titulo['data_vencimento'] is not None:
+        vencimento = titulo['data_vencimento']
     if decisao is None:
         for dia, valor in pagos.items():
-            somar(dia, 'realizado', valor)
+            somar(dia, 'realizado', valor, valor_em=vencimento)
         if saldo is not None:
             somar(titulo['data_vencimento'], 'devido', saldo)
         return dias
@@ -546,7 +558,7 @@ def distribuir_nos_dias(titulo, decisao) -> dict[date, dict]:
     desde = desde.date() if isinstance(desde, datetime) else desde
     for dia, valor in pagos.items():
         if dia < desde:
-            somar(dia, 'realizado', valor)
+            somar(dia, 'realizado', valor, valor_em=vencimento)
     dia = decisao['data_pagamento']
     realizado = max(
         sum((v for d, v in pagos.items() if d >= desde), ZERO),
