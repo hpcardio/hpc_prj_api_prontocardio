@@ -119,6 +119,13 @@ def test_vencimento_pode_voltar_e_observacao_e_opcional():
     assert cursor.executados[4][1]['observacao'] is None
 
 
+def test_sem_limite_para_frente():
+    # Como no MV: qualquer data futura (ex.: o ano seguinte).
+    cursor = Cursor()
+    resultado = prorrogar(cursor, vencimento_novo=date(2028, 1, 4))
+    assert resultado['vencimento_novo'] == date(2028, 1, 4)
+
+
 @pytest.mark.parametrize(
     ('cursor', 'campos', 'status', 'trecho'),
     [
@@ -142,12 +149,6 @@ def test_vencimento_pode_voltar_e_observacao_e_opcional():
             'igual ao atual',
         ),
         (Cursor(motivo=None), {}, 422, 'Motivo'),
-        (
-            Cursor(),
-            {'vencimento_novo': date(2028, 8, 25)},
-            422,
-            'passa de um ano',
-        ),
         (Cursor(), {'vencimento_novo': date(2026, 11, 1)}, 422, '31 dias'),
         (Cursor(rowcount=0), {}, 409, 'não atualizou'),
     ],

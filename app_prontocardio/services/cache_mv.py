@@ -132,6 +132,35 @@ class CacheCurto:
                 reserva_usada.set(lida_em)
             return [dict(linha) for linha in lidas]
 
+    def atualizar_linhas(self, alterar: Callable[[dict], dict | None]) -> int:
+        """Aplica ``alterar`` às linhas guardadas (cache e reservas).
+
+        ``alterar`` devolve a linha nova ou ``None`` para manter a linha.
+        Serve para refletir na hora uma gravação feita pelo próprio sistema
+        no MV, sem descartar o cache inteiro (a releitura leva ~20 s).
+        Devolve quantas linhas mudaram.
+        """
+        mudadas = 0
+
+        def aplicar(linhas):
+            nonlocal mudadas
+            novas = []
+            for linha in linhas:
+                nova = alterar(dict(linha))
+                if nova is None:
+                    novas.append(linha)
+                else:
+                    mudadas += 1
+                    novas.append(nova)
+            return tuple(novas)
+
+        with self._lock:
+            for chave, (expira_em, linhas) in list(self._itens.items()):
+                self._itens[chave] = (expira_em, aplicar(linhas))
+            for chave, (lida_em, linhas) in list(self._reservas.items()):
+                self._reservas[chave] = (lida_em, aplicar(linhas))
+        return mudadas
+
     def limpar(self) -> None:
         with self._lock:
             self._itens.clear()
