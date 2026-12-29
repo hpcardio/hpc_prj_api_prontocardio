@@ -416,6 +416,9 @@ def montar_titulos(linhas, pagamentos_manuais, tratamentos, marcas, hoje):
                 row.get('codigo_conta_contabil')
             ),
             'conta_contabil': row.get('conta_contabil'),
+            # Processo do título no MV (CON_PAG.CD_PROCESSO).
+            'codigo_processo': _codigo_opcional(row.get('codigo_processo')),
+            'processo': row.get('processo'),
             'empresa': row.get('empresa'),
             'classificacao': row.get('classificacao'),
             'data_vencimento': vencimento,
