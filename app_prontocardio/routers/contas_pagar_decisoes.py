@@ -508,7 +508,9 @@ def _faixas():
 def distribuir_nos_dias(titulo, decisao) -> dict[date, dict]:
     """Em que dia cada parte do título entra e em qual faixa.
 
-    Valor do dia = realizado + decidido + devido, sem sobreposição:
+    Valor do dia = valor dos títulos que vencem no dia, só pelo
+    vencimento (mesmo pago ou decidido em outro dia). Devido, decidido e
+    realizado não se sobrepõem:
 
     - Com decisão "Pagar": o título vai para o dia da decisão. O que o MV
       baixou desde a decisão é realizado; o que falta do valor decidido é
@@ -527,12 +529,13 @@ def distribuir_nos_dias(titulo, decisao) -> dict[date, dict]:
             return
         parte = dias.setdefault(dia, {**_faixas(), 'pago_decidido': ZERO})
         parte[faixa] += valor
-        parte['valor'] += valor
         if decidida and faixa == 'realizado':
             parte['pago_decidido'] += valor
 
     pagos = titulo['pagos'] if titulo is not None else {}
     saldo = titulo['saldo'] if titulo is not None else None
+    if titulo is not None:
+        somar(titulo['data_vencimento'], 'valor', titulo['valor'])
     if decisao is None:
         for dia, valor in pagos.items():
             somar(dia, 'realizado', valor)
