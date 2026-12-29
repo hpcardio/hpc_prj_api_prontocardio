@@ -507,6 +507,14 @@ def _faixas():
     return dict.fromkeys(FAIXAS_DO_DIA, ZERO)
 
 
+def _parte_vazia():
+    return {
+        **_faixas(),
+        'pago_decidido': ZERO,
+        'realizado_no_vencimento': ZERO,
+    }
+
+
 def distribuir_nos_dias(titulo, decisao) -> dict[date, dict]:
     """Em que dia cada parte do título entra e em qual faixa.
 
@@ -525,12 +533,14 @@ def distribuir_nos_dias(titulo, decisao) -> dict[date, dict]:
       devido no dia do vencimento.
 
     Cada parte leva a marca ``decidida`` (vem da decisão) para separar o
-    "pago sem decisão".
+    "pago sem decisão". O realizado se divide em ``realizado_no_vencimento``
+    (baixa no próprio dia do vencimento do título) e, por diferença, o de
+    outros vencimentos (atrasados, antecipados, decididos para o dia).
     """
     dias: dict[date, dict] = {}
 
     def parte_do(dia):
-        return dias.setdefault(dia, {**_faixas(), 'pago_decidido': ZERO})
+        return dias.setdefault(dia, _parte_vazia())
 
     def somar(dia, faixa, valor, decidida=False, valor_em=None):
         if dia is None or valor <= ZERO:
@@ -539,6 +549,8 @@ def distribuir_nos_dias(titulo, decisao) -> dict[date, dict]:
         parte[faixa] += valor
         if decidida and faixa == 'realizado':
             parte['pago_decidido'] += valor
+        if faixa == 'realizado' and dia == vencimento:
+            parte['realizado_no_vencimento'] += valor
         valor_em = dia if valor_em is None else valor_em
         if valor_em is not _SEM_VENCIMENTO:
             parte_do(valor_em)['valor'] += valor
@@ -591,6 +603,8 @@ def montar_painel(
             **_faixas(),
             'decidido_pago': ZERO,
             'decidido_pendente': ZERO,
+            'realizado_no_vencimento': ZERO,
+            'realizado_outros_vencimentos': ZERO,
             'titulos': 0,
             'decisoes': 0,
         }
@@ -622,6 +636,10 @@ def montar_painel(
                 cel[faixa] += parte[faixa]
             cel['decidido_pago'] += parte['pago_decidido']
             cel['decidido_pendente'] += parte['decidido']
+            cel['realizado_no_vencimento'] += parte['realizado_no_vencimento']
+            cel['realizado_outros_vencimentos'] += (
+                parte['realizado'] - parte['realizado_no_vencimento']
+            )
             cel['titulos'] += 1
     for decisao in decisoes:
         cel = calendario.get(decisao['data_pagamento'])
@@ -651,7 +669,7 @@ def montar_painel(
             'decisao': decisao,
             # Quanto o título soma em cada faixa do dia (zero quando foi
             # para outro dia).
-            'no_dia': no_dia or {**_faixas(), 'pago_decidido': ZERO},
+            'no_dia': no_dia or _parte_vazia(),
         })
     itens.sort(
         key=lambda t: (
@@ -669,6 +687,12 @@ def montar_painel(
     resumo['decidido_pago'] = sum((p['pago_decidido'] for p in partes), ZERO)
     resumo['decidido_pendente'] = resumo['decidido']
     resumo['pago_sem_decisao'] = resumo['realizado'] - resumo['decidido_pago']
+    resumo['realizado_no_vencimento'] = sum(
+        (p['realizado_no_vencimento'] for p in partes), ZERO
+    )
+    resumo['realizado_outros_vencimentos'] = (
+        resumo['realizado'] - resumo['realizado_no_vencimento']
+    )
     resumo['decisoes'] = len(decisoes_do_dia)
     return calendario, itens, resumo
 

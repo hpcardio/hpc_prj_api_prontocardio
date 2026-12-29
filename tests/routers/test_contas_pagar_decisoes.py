@@ -368,6 +368,55 @@ def test_pago_de_titulo_decidido_continua_no_valor_do_dia_da_decisao():
     assert resumo['pago_sem_decisao'] == Decimal('30.00')
 
 
+def test_realizado_dividido_entre_vencimento_do_dia_e_outros():
+    semana = (date(2026, 12, 21), date(2026, 12, 27))
+    # 1 (vence 20/12) decidido para hoje e baixado hoje.
+    decidido_pago = {
+        **LINHAS[0],
+        'tipo_quitacao': 'quitado',
+        'valor_honrado_oracle': Decimal('100'),
+        'pagamentos_mv': '2026-12-23=100.00=28=Débito C/C',
+    }
+    # 11 vence hoje e foi baixado hoje, sem decisão.
+    no_vencimento = linha(
+        11,
+        40,
+        '40',
+        HOJE,
+        tipo_quitacao='quitado',
+        valor_honrado_oracle=Decimal('40'),
+        pagamentos_mv='2026-12-23=40.00=28=Débito C/C',
+    )
+    lista = dec.montar_titulos(
+        [decidido_pago, *LINHAS[1:], no_vencimento],
+        {},
+        TRATAMENTOS,
+        MARCAS,
+        HOJE,
+    )
+    decisoes = [decisao(1, 1, HOJE, '100', datetime(2026, 12, 22, 8))]
+    calendario, itens, resumo = dec.montar_painel(
+        lista, decisoes, HOJE, *semana, HOJE
+    )
+    # Realizado de hoje: 100 (decidido, vence 20) + 30 (5, vence 21) +
+    # 40 (11, vence hoje).
+    assert resumo['realizado'] == Decimal('170.00')
+    assert resumo['realizado_no_vencimento'] == Decimal('40.00')
+    assert resumo['realizado_outros_vencimentos'] == Decimal('130.00')
+    assert calendario[HOJE]['realizado_no_vencimento'] == Decimal('40.00')
+    assert calendario[HOJE]['realizado_outros_vencimentos'] == Decimal(
+        '130.00'
+    )
+    # Dia 22: o 4 foi baixado no próprio vencimento.
+    dia_22 = calendario[date(2026, 12, 22)]
+    assert dia_22['realizado_no_vencimento'] == Decimal('40.00')
+    assert dia_22['realizado_outros_vencimentos'] == 0
+    no_dia = {i['codigo_parcela']: i['no_dia'] for i in itens}
+    assert no_dia[11]['realizado_no_vencimento'] == Decimal('40.00')
+    assert no_dia[1]['realizado_no_vencimento'] == 0
+    assert no_dia[5]['realizado_no_vencimento'] == 0
+
+
 def test_decisao_de_titulo_fora_do_mv_conta_como_decidido():
     semana = (date(2026, 12, 21), date(2026, 12, 27))
     calendario, _, _ = dec.montar_painel(
@@ -565,6 +614,7 @@ def test_painel_serializa_e_informa_permissao(mv, monkeypatch):
         'decidido': '100.00',
         'realizado': '0.00',
         'pago_decidido': '0.00',
+        'realizado_no_vencimento': '0.00',
     }
     assert resposta['itens'][0]['decisao']['situacao'] == 'aguardando'
     assert resposta['itens'][0]['data_vencimento'] == '2026-12-20'
