@@ -597,7 +597,9 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
     usuario: AcessoFila,
     session: SessionPostgres,
     oracle: SessionOracle,
-    situacao: Literal['pendente', 'pronta', 'a_classificar', 'lancada', 'cancelada', 'todas'] = 'pendente',
+    situacao: Literal[
+        'pendente', 'entrada_mv', 'pronta', 'a_classificar', 'lancada', 'cancelada', 'todas'
+    ] = 'pendente',
     cd_oficina: int | None = None,
     desde: Annotated[date | None, Query()] = None,
     cd_setor: int | None = None,
@@ -608,8 +610,11 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
     não enviada ao financeiro (sem boleto ou com boleto divergente).
     ``a_classificar``: fornecedor sem regra possível (só o financeiro vê).
     ``lancada``: já existe título (CON_PAG) no MV para fornecedor+número. Nota
-    com entrada (ENT_SERV) no MV mas ainda sem título segue como as demais
-    (pendente/pronta), com ``entrada_mv`` verdadeiro.
+    com entrada (ENT_SERV) no MV mas ainda sem título segue o ciclo de boletos
+    das pendentes (situação ``pendente``, ``entrada_mv`` verdadeiro), mas não
+    entra em "A lançar": o setor já lançou no MV.
+    ``entrada_mv``: só essas notas (lançadas no MV, sem título), com ou sem
+    boleto — o financeiro importa a entrada com o boleto do setor.
     ``pronta``: pendente com boleto(s) anexado(s) e sem divergência — os
     títulos que o financeiro pode importar.
     ``cancelada``: cancelada (ou substituída) no Emissor Nacional e ainda não lançada no MV.
@@ -709,9 +714,15 @@ def listar_recebidas(  # noqa: PLR0912, PLR0915 -- fila + escopo da oficina; his
         if situacao == 'pronta':
             if not pronta:
                 continue
-        elif situacao not in ('todas', situacao_nota) or (situacao == 'pendente' and pronta):
+        elif situacao == 'entrada_mv':
+            if not entrada_sem_titulo(mv):
+                continue
+        elif situacao not in ('todas', situacao_nota) or (
+            situacao == 'pendente' and (pronta or entrada_sem_titulo(mv))
+        ):
             # Enviada ao financeiro (boleto sem divergência) sai de "A lançar":
-            # fica só em "Prontas para o financeiro".
+            # fica só em "Prontas para o financeiro". Entrada já lançada no MV
+            # também sai: fica em "Lançadas no MV · sem título".
             continue
 
         discriminacao = (nota['discriminacao'] or '').strip()
@@ -818,14 +829,14 @@ def devolvida_ao_setor(desfeita: dict | None, resumo_boletos: dict | None) -> bo
 
 def prioridade_na_fila(item: dict) -> int:
     """-1 = devolvida pelo financeiro; 0 = a lançar · falta boleto; 1 = boleto
-    divergente; 2 = pronta para o financeiro; 3 = sem setor/cancelada; 4 = já
-    lançada no MV."""
+    divergente ou lançada no MV sem boleto; 2 = pronta para o financeiro; 3 =
+    sem setor/cancelada; 4 = já lançada no MV."""
     boletos = item.get('boletos') or {}
     if item['situacao'] == 'pendente':
         if item.get('devolvida'):
             return -1
         if not boletos:
-            return 0
+            return 1 if item.get('entrada_mv') else 0
         return 2 if item.get('pronta') else 1
     if item['situacao'] in ('a_classificar', 'cancelada'):
         return 3

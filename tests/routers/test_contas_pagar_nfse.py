@@ -740,12 +740,46 @@ def test_entrada_no_mv_sem_titulo_segue_o_ciclo_das_pendentes():
     postgres = FakeSession([[True], [NOTA_LANCADA], REGRAS])
     oracle = FakeSession([sem_titulo, [HOSPITAL]])
 
-    resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='pendente')
+    resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='entrada_mv')
 
     item = resposta['itens'][0]
     assert item['situacao'] == 'pendente'
     assert item['entrada_mv'] is True
     assert item['mv']['cd_ent_serv'] == 900
+
+
+@pytest.mark.parametrize(('situacao', 'aparece'), [
+    ('pendente', False), ('entrada_mv', True), ('todas', True), ('lancada', False),
+])
+def test_entrada_no_mv_sai_de_a_lancar(situacao, aparece):
+    """O setor já lançou no MV: não fica em "A lançar", e sim em "Lançadas no MV · sem título"."""
+    sem_titulo = [{'cnpj': '33333333000133', 'nr_documento': '055', 'cd_ent_serv': 900,
+                   'cd_con_pag': None, 'origem': 'ENT_SERV'}]
+    postgres = FakeSession([[True], [NOTA_LANCADA], REGRAS])
+    oracle = FakeSession([sem_titulo, [HOSPITAL]])
+
+    resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao=situacao)
+
+    assert bool(resposta['itens']) is aparece
+
+
+def test_filtro_entrada_mv_nao_traz_nota_sem_lancamento():
+    postgres = FakeSession([[True], [NOTA_LANCADA], REGRAS])
+    oracle = FakeSession([[], [HOSPITAL]])
+
+    resposta = rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='entrada_mv')
+
+    assert resposta['itens'] == []
+    # Sem lançamento no MV continua em "A lançar".
+    postgres = FakeSession([[True], [NOTA_LANCADA], REGRAS])
+    oracle = FakeSession([[], [HOSPITAL]])
+    assert rota.listar_recebidas(_usuario(perfil='ti'), postgres, oracle, situacao='pendente')['itens']
+
+
+def test_prioridade_da_entrada_no_mv_vem_depois_do_falta_boleto():
+    falta = {'situacao': 'pendente', 'boletos': None}
+    entrada = {'situacao': 'pendente', 'boletos': None, 'entrada_mv': True}
+    assert rota.prioridade_na_fila(falta) < rota.prioridade_na_fila(entrada)
 
 
 def test_entrada_sem_titulo_nao_aparece_em_lancadas():
