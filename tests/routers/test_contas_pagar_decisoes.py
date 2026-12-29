@@ -45,6 +45,8 @@ LINHAS = [
         date(2026, 12, 20),
         codigo_conta_contabil=Decimal('4101'),
         conta_contabil='SERVICOS DE LAVANDERIA',
+        codigo_processo=Decimal('12'),
+        processo='Fornecedores',
     ),
     # Acordo: classificação ACORDO no MV e vencimento já prorrogado.
     linha(
@@ -426,6 +428,10 @@ def test_painel_serializa_e_informa_permissao(mv, monkeypatch):
     assert por_parcela[5]['centros_custo'] == []
     assert por_parcela[1]['codigo_conta_contabil'] == 4101
     assert por_parcela[1]['conta_contabil'] == 'SERVICOS DE LAVANDERIA'
+    assert por_parcela[1]['codigo_processo'] == 12
+    assert por_parcela[1]['processo'] == 'Fornecedores'
+    assert por_parcela[5]['codigo_processo'] is None
+    assert por_parcela[5]['processo'] is None
 
 
 def test_painel_abre_sem_centro_de_custo_quando_o_mv_falha(mv, monkeypatch):
