@@ -528,6 +528,7 @@ def mv(monkeypatch):
     monkeypatch.setattr(dec, 'garantir_tabela', lambda s: None)
     monkeypatch.setattr(dec.marcas_recorrentes, 'obter', lambda s: MARCAS)
     monkeypatch.setattr(dec, '_ler_centros_de_custo', lambda o, c: CENTROS)
+    monkeypatch.setattr(dec, '_ler_valor_bruto_log', lambda o, c: [])
     dec.cache_contas_pagar.limpar()
     yield
     dec.cache_contas_pagar.limpar()

@@ -285,6 +285,115 @@ def centros_de_custo(oracle, codigos_contas_pagar) -> dict[int, list[dict]]:
     return por_titulo
 
 
+# Encargos (juros/multas) lançados no MV alterando o valor bruto do título:
+# o MV não separa juros de multa nesse caso; o log (triggers *_GRAVA_LOG)
+# guarda cada "Vl. Bruto" com data/hora e usuário.
+SQL_VALOR_BRUTO_LOG = text(
+    r"""
+    SELECT l.cd_conta AS codigo_contas_pagar,
+           l.dt_modificacao AS em,
+           l.tp_modificacao AS tipo,
+           l.cd_usuario AS login_mv,
+           u.nm_usuario AS usuario_nome,
+           REGEXP_SUBSTR(l.campos_modificados,
+                         'Vl\. Bruto: *([0-9.,]+)', 1, 1, NULL, 1) AS bruto
+      FROM dbamv.log_con_pag_con_rec l
+      LEFT JOIN dbasgu.usuarios u ON u.cd_usuario = l.cd_usuario
+     WHERE l.tp_conta = 'P'
+       AND l.cd_conta IN :codigos
+       AND l.tp_modificacao IN ('I', 'U')
+       AND INSTR(l.campos_modificados, 'Vl. Bruto:') > 0
+    """
+).bindparams(bindparam('codigos', expanding=True))
+
+
+def _ler_valor_bruto_log(oracle, codigos) -> list[dict]:
+    linhas = []
+    for inicio in range(0, len(codigos), LOTE_CENTROS_CUSTO):
+        lote = list(codigos[inicio : inicio + LOTE_CENTROS_CUSTO])
+        linhas.extend(
+            dict(row)
+            for row in oracle.execute(
+                SQL_VALOR_BRUTO_LOG, {'codigos': lote}
+            ).mappings()
+        )
+    return linhas
+
+
+def _bruto(valor) -> Decimal | None:
+    texto = str(valor or '').strip()
+    if not texto:
+        return None
+    try:
+        return Decimal(texto.replace('.', '').replace(',', '.'))
+    except ArithmeticError:
+        return None
+
+
+def encargos_do_log(linhas) -> dict:
+    """Acréscimo no valor bruto depois do dia do lançamento, por título.
+
+    O valor lançado é o último "Vl. Bruto" do dia da inclusão (o título se
+    monta em várias gravações no mesmo dia). Alterações em dias seguintes
+    que aumentam o valor são os encargos (juros/multas lançados no MV).
+    """
+    por_titulo: dict[int, list[dict]] = {}
+    for row in linhas:
+        bruto = _bruto(row.get('bruto'))
+        em = row.get('em')
+        if bruto is None or em is None:
+            continue
+        por_titulo.setdefault(int(row['codigo_contas_pagar']), []).append({
+            **row,
+            'bruto': bruto,
+        })
+    encargos = {}
+    for codigo, eventos in por_titulo.items():
+        eventos.sort(key=lambda e: (e['em'], e['tipo'] != 'I'))
+        inclusao = next((e for e in eventos if e['tipo'] == 'I'), eventos[0])
+        dia = inclusao['em'].date()
+        do_dia = [e for e in eventos if e['em'].date() <= dia]
+        lancado = do_dia[-1]['bruto']
+        anterior, alteracoes = lancado, []
+        for evento in eventos:
+            if evento['em'].date() <= dia or evento['bruto'] == anterior:
+                continue
+            alteracoes.append({
+                'em': evento['em'],
+                'login_mv': evento.get('login_mv'),
+                'usuario_nome': evento.get('usuario_nome'),
+                'de': anterior,
+                'para': evento['bruto'],
+            })
+            anterior = evento['bruto']
+        acrescimo = anterior - lancado
+        if alteracoes and acrescimo > 0:
+            encargos[codigo] = {
+                'valor_lancado': lancado,
+                'valor_atual': anterior,
+                'valor': acrescimo,
+                'alteracoes': alteracoes,
+            }
+    return encargos
+
+
+def encargos_no_mv(oracle, codigos_contas_pagar) -> dict:
+    codigos = tuple(
+        sorted({
+            int(codigo)
+            for codigo in codigos_contas_pagar
+            if codigo is not None
+        })
+    )
+    if not codigos:
+        return {}
+    linhas = cache_contas_pagar.linhas(
+        ('decisoes-encargos-mv', codigos),
+        lambda: _ler_valor_bruto_log(oracle, codigos),
+    )
+    return encargos_do_log(linhas)
+
+
 class _CacheRecorrentes:
     """Marcas de recorrentes: versão ativa ou, sem ativa, a última carregada.
 
@@ -490,15 +599,36 @@ def situacao_da_decisao(decisao, titulo, hoje) -> tuple[str, Decimal]:
         pago = sum(
             (v for dia, v in titulo['pagos'].items() if dia >= desde), ZERO
         )
-    if titulo is not None and (
-        titulo['saldo'] <= 0 or pago >= decisao['valor']
-    ):
-        return 'pago', decisao['valor']
+    valor = decisao.get('valor_atual', decisao['valor'])
+    if titulo is not None and (titulo['saldo'] <= 0 or pago >= valor):
+        return 'pago', valor
     if pago > 0:
         return 'parcial', pago
     if decisao['data_pagamento'] < hoje:
         return 'nao_pago', ZERO
     return 'aguardando', ZERO
+
+
+def cobrir_acrescimo(decisao, encargos) -> None:
+    """A decisão "Pagar" é do título: cobre os encargos lançados depois.
+
+    Juros/multas lançados no MV (aumento do valor bruto) depois da decisão
+    aumentam o saldo; sem isso a diferença voltava ao Devido de um título
+    já decidido. ``valor`` continua o gravado na decisão; ``valor_atual``
+    soma os aumentos registrados no log do MV depois de ``decidido_em``.
+    """
+    desde = decisao['decidido_em']
+    acrescimo = ZERO
+    for alteracao in (encargos or {}).get('alteracoes', []):
+        em = alteracao['em']
+        posterior = (
+            em > desde if isinstance(desde, datetime) else em.date() >= desde
+        )
+        if posterior:
+            acrescimo += alteracao['para'] - alteracao['de']
+    acrescimo = max(acrescimo, ZERO)
+    decisao['valor_atual'] = decisao['valor'] + acrescimo
+    decisao['acrescimo_apos_decisao'] = acrescimo
 
 
 def _dias(inicio: date, fim: date):
@@ -586,7 +716,9 @@ def distribuir_nos_dias(titulo, decisao) -> dict[date, dict]:
         sum((v for d, v in pagos.items() if d >= desde), ZERO),
         decisao.get('pago') or ZERO,
     )
-    decidido = max(decisao['valor'] - realizado, ZERO)
+    decidido = max(
+        decisao.get('valor_atual', decisao['valor']) - realizado, ZERO
+    )
     if saldo is not None:
         decidido = min(decidido, max(saldo, ZERO))
     somar(dia, 'realizado', realizado, decidida=True)
@@ -596,12 +728,18 @@ def distribuir_nos_dias(titulo, decisao) -> dict[date, dict]:
     return dias
 
 
-def montar_painel(
-    titulos, decisoes, data: date, inicio: date, fim: date, hoje
+def montar_painel(  # noqa: PLR0913, PLR0917
+    titulos, decisoes, data: date, inicio: date, fim: date, hoje, encargos=None
 ):
     por_parcela = {t['codigo_parcela']: t for t in titulos}
     decisao_da_parcela = {d['codigo_parcela']: d for d in decisoes}
     for decisao in decisoes:
+        titulo = por_parcela.get(decisao['codigo_parcela'])
+        if titulo is not None and encargos:
+            cobrir_acrescimo(
+                decisao,
+                encargos.get(_codigo_opcional(titulo['codigo_contas_pagar'])),
+            )
         situacao, pago = situacao_da_decisao(
             decisao, por_parcela.get(decisao['codigo_parcela']), hoje
         )
@@ -763,6 +901,22 @@ def _serializar_decisao(decisao):
     return {chave: _texto(valor) for chave, valor in decisao.items()}
 
 
+def _serializar_encargos(encargos):
+    if not encargos:
+        return None
+    return {
+        **{
+            chave: _texto(valor)
+            for chave, valor in encargos.items()
+            if chave != 'alteracoes'
+        },
+        'alteracoes': [
+            {chave: _texto(valor) for chave, valor in alteracao.items()}
+            for alteracao in encargos['alteracoes']
+        ],
+    }
+
+
 def _serializar_item(item):
     return {
         **{
@@ -833,8 +987,23 @@ def painel(
         t['codigo_parcela'] for t in titulos if t['saldo'] > 0
     ]
     decisoes = _ler_decisoes(session, inicio, fim, parcelas_em_aberto)
+    # Encargos dos títulos decididos: a decisão cobre o que o MV acrescentou
+    # depois dela (juros/multas no valor bruto).
+    encargos_indisponiveis = False
+    decididos = {d['codigo_parcela'] for d in decisoes}
+    try:
+        encargos = encargos_no_mv(
+            oracle,
+            [
+                t['codigo_contas_pagar']
+                for t in titulos
+                if t['codigo_parcela'] in decididos
+            ],
+        )
+    except SQLAlchemyError:
+        encargos, encargos_indisponiveis = {}, True
     calendario, itens, resumo = montar_painel(
-        titulos, decisoes, data, inicio, fim, hoje
+        titulos, decisoes, data, inicio, fim, hoje, encargos
     )
     vencidos = (
         vencidos_a_decidir(titulos, decisoes, hoje) if data == hoje else []
@@ -850,11 +1019,28 @@ def painel(
     except SQLAlchemyError:
         # A pauta abre sem o centro de custo; a tela avisa.
         centros, centros_indisponiveis = {}, True
+    if not encargos_indisponiveis:
+        try:
+            encargos = {
+                **encargos,
+                **encargos_no_mv(
+                    oracle,
+                    [
+                        item.get('codigo_contas_pagar')
+                        for item in [*itens, *vencidos]
+                    ],
+                ),
+            }
+        except SQLAlchemyError:
+            # A pauta abre sem os encargos; a tela avisa.
+            encargos_indisponiveis = True
     for item in [*itens, *vencidos]:
         codigo = _codigo_opcional(item.get('codigo_contas_pagar'))
         item['centros_custo'] = centros.get(codigo, [])
+        item['encargos'] = _serializar_encargos(encargos.get(codigo))
     return {
         'centros_custo_indisponiveis': centros_indisponiveis,
+        'encargos_indisponiveis': encargos_indisponiveis,
         'data': data.isoformat(),
         'hoje': hoje.isoformat(),
         'inicio': inicio.isoformat(),
