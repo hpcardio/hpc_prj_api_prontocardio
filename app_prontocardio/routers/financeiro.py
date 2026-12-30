@@ -85,6 +85,10 @@ from app_prontocardio.services import (
     medicao,
     oracle_cache,
 )
+from app_prontocardio.services.associacao_ipm_sem_processo import (
+    consultar_protocolos_sem_processo,
+    validar_origem_sem_processo,
+)
 from app_prontocardio.services.importacao_glosas_ipm import (
     indexar_itens_oracle,
     itens_oracle_das_linhas,
@@ -3117,7 +3121,13 @@ def _validar_remessa_associacao_manual(  # noqa: PLR0913
             'nr': protocolo,
         },
     )
-    if not origem_existe:
+    if not origem_existe and not validar_origem_sem_processo(
+        session,
+        processo=processo,
+        competencia=competencia,
+        nr=protocolo,
+        cd_remessa=cd_remessa,
+    ):
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
             detail='O processo informado não está pendente de associação.',
@@ -4198,6 +4208,43 @@ def consultar_associacoes_remessas_ipm(  # noqa: PLR0912, PLR0913, PLR0915
         'offset': offset,
         'resumo': resumo,
     }
+
+
+@router.get('/associacoes-remessas-ipm/sem-processo')
+def consultar_protocolos_ipm_sem_processo(  # noqa: PLR0913
+    usuario_atual: ValidaUsuarioAtual,
+    session: SessionPostgres,
+    nr: Annotated[str | None, Query(max_length=100)] = None,
+    competencia: Annotated[str | None, Query(max_length=7)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 10,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    """Protocolos do demonstrativo IPM sem processo (cogestão não lida)."""
+    if not all(
+        _tabela_ipm_existe(session, tabela)
+        for tabela in (
+            'glossas_nao_vinculadas_ipm',
+            'demonstrativo_processos_ipm',
+            'associacoes_remessas_ipm_manuais',
+            'processos_ipm',
+        )
+    ) or not _tabela_schema_existe(
+        session, 'api_prontocardio_staging', 'ipm_itens_oracle'
+    ):
+        return {
+            'protocolos': [],
+            'total': 0,
+            'limit': limit,
+            'offset': offset,
+            'resumo': {
+                'protocolos': 0,
+                'associados': 0,
+                'valor_glosado': Decimal('0.00'),
+            },
+        }
+    return consultar_protocolos_sem_processo(
+        session, nr=nr, competencia=competencia, limit=limit, offset=offset
+    )
 
 
 @router.post(
