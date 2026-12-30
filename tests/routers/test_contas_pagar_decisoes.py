@@ -763,6 +763,8 @@ def test_historico_de_vencimento_junta_receita_certa_e_mv(monkeypatch):
 
     monkeypatch.setattr(dec, '_ler_historico_mv', historico_mv)
     monkeypatch.setattr(dec, '_ler_motivos_mv', lambda o: MOTIVOS)
+    monkeypatch.setattr(dec, '_ler_linhagem_mv', lambda o, p: (None, []))
+    monkeypatch.setattr(dec, '_ler_linhagem_rc', lambda s, p, c: ([], [], []))
     resposta = dec.historico_de_vencimento(
         1, usuario(telas=[dec.TELA_DIRECAO]), Sessao(), None
     )
@@ -785,12 +787,16 @@ def test_historico_abre_sem_o_mv(monkeypatch):
     monkeypatch.setattr(dec, 'garantir_tabela', lambda s: None)
     monkeypatch.setattr(dec, '_ler_alteracoes', lambda s, p: [ALTERACAO_RC])
     monkeypatch.setattr(dec, '_ler_historico_mv', falha)
+    monkeypatch.setattr(dec, '_ler_linhagem_mv', falha)
+    monkeypatch.setattr(dec, '_ler_linhagem_rc', lambda s, p, c: ([], [], []))
     resposta = dec.historico_de_vencimento(
         1, usuario(telas=['contas_pagar_operacao']), Sessao(), None
     )
     assert resposta['historico_mv_indisponivel'] is True
     assert [h['origem'] for h in resposta['historico']] == ['receita_certa']
     assert resposta['motivos'] == []
+    assert resposta['linhagem_mv_indisponivel'] is True
+    assert [e['tipo'] for e in resposta['linhagem']] == ['prorrogacao']
 
 
 def test_historico_le_so_a_parcela_e_so_prorrogacoes_de_pagar():
@@ -877,3 +883,201 @@ def test_painel_traz_vencidos_a_decidir_so_hoje(mv, monkeypatch):
     )
     assert outro_dia['vencidos_a_decidir'] == []
     assert outro_dia['resumo']['vencidos_a_decidir'] == '0.00'
+
+
+# ----------------------------------------------- pagamentos e linhagem
+
+
+def test_titulo_traz_a_data_de_cada_pagamento():
+    por_parcela = {t['codigo_parcela']: t for t in titulos()}
+    assert por_parcela[5]['pagamentos'] == [
+        {'data': '2026-12-23', 'valor': '30.00', 'processo': 'Débito C/C'}
+    ]
+    assert por_parcela[2]['pagamentos'] == []
+
+
+TITULO_MV = {
+    'codigo_contas_pagar': 4827,
+    'numero_parcela': 22,
+    'lancado_em': datetime(2022, 9, 6),
+    'login_mv': 'RH000001',
+    'usuario_nome': 'OPERADOR LANCAMENTO',
+    'importado_em': None,
+}
+
+
+def log(em, login, campos):
+    return {
+        'em': em,
+        'tipo': 'I',
+        'login_mv': login,
+        'usuario_nome': f'NOME {login}',
+        'campos': campos,
+    }
+
+
+LOG_MV = [
+    log(
+        datetime(2022, 9, 6, 14, 36, 59),
+        'RH000001',
+        'Conta inserida. Campos: Documento: PARC 22/30; Data Lançamento: '
+        '06/09/2022; ',
+    ),
+    log(
+        datetime(2026, 11, 24, 19, 40, 21),
+        'RH000002',
+        'Conta alterada. Campos: Observação: ACORDO; Classificação: 1; ',
+    ),
+    # Outra parcela do mesmo título: fica de fora.
+    log(
+        datetime(2026, 11, 27, 11, 6, 54),
+        'RH000003',
+        'Pagamento 97418 da parcela 21. Campos: Dt. Pagamento: 26/11/26; '
+        'Vl. Pago: 50000; ',
+    ),
+    log(
+        datetime(2026, 12, 29, 9, 3, 36),
+        'RH000004',
+        'Pagamento 99393 da parcela 22. Campos: Dt. Pagamento: 28/12/26; '
+        'Vl. Pago: 50000; Vl. Acréscimo: ; Vl. Desconto: 150,5; ',
+    ),
+    log(
+        datetime(2026, 12, 29, 10, 0, 0),
+        'RH000004',
+        'Cancelamento do pagamento 99393 da parcela 22.',
+    ),
+]
+
+
+def test_linhagem_junta_mv_vencimentos_e_receita_certa():
+    vencimentos = dec.juntar_historico([ALTERACAO_RC], [])
+    decisoes = [
+        {
+            'decidido_em': datetime(2026, 12, 28, 16, 36),
+            'decidido_por_nome': 'Direção',
+            'data_pagamento': date(2026, 12, 28),
+            'valor': Decimal('50000'),
+            'observacao': None,
+            'cancelado_em': None,
+            'cancelado_por_nome': None,
+        }
+    ]
+    baixas_rc = [{'cd_pagcon_pag': 99393, 'usuario_nome': 'Analista RC'}]
+    linhagem = dec.montar_linhagem(
+        TITULO_MV, LOG_MV, vencimentos, [], baixas_rc, decisoes
+    )
+    tipos = [e['tipo'] for e in linhagem]
+    assert tipos[0] == 'lancamento'
+    assert tipos.count('baixa') == 1  # o da parcela 21 ficou de fora
+    assert {'estorno', 'alteracao', 'prorrogacao', 'decisao'} <= set(tipos)
+    # Do mais antigo para o mais recente.
+    assert [e['em'] for e in linhagem] == sorted(
+        (e['em'] for e in linhagem), key=lambda v: v[:19]
+    )
+    lancamento = linhagem[0]
+    assert lancamento['em'] == '2022-09-06T14:36:59'
+    assert lancamento['login_mv'] == 'RH000001'
+    assert lancamento['usuario_nome'] == 'NOME RH000001'
+    assert lancamento['documento'] == 'PARC 22/30'
+    alteracao = next(e for e in linhagem if e['tipo'] == 'alteracao')
+    assert alteracao['descricao'] == 'Observação: ACORDO; Classificação: 1'
+    baixa = next(e for e in linhagem if e['tipo'] == 'baixa')
+    assert baixa['em'] == '2026-12-29T09:03:36'
+    assert baixa['data_pagamento'] == '2026-12-28'
+    assert baixa['valor'] == '50000.00'
+    assert baixa['desconto'] == '150.50'
+    assert baixa['acrescimo'] is None
+    assert baixa['login_mv'] == 'RH000004'
+    # A baixa feita pelo Receita Certa leva o usuário do sistema.
+    assert baixa['origem'] == 'receita_certa'
+    assert baixa['usuario_rc'] == 'Analista RC'
+    decisao_ = next(e for e in linhagem if e['tipo'] == 'decisao')
+    assert decisao_['usuario_rc'] == 'Direção'
+    assert (
+        decisao_['descricao'] == 'Decisão "Pagar" em 28/12/2026 · R$ 50.000,00'
+    )
+
+
+def test_linhagem_importacao_pela_entrada_e_pelo_receita_certa():
+    importado = {**TITULO_MV, 'importado_em': datetime(2026, 11, 20)}
+    linhagem = dec.montar_linhagem(importado, LOG_MV[:1], [], [], [], [])
+    assert linhagem[0]['tipo'] == 'importacao'
+    assert linhagem[0]['descricao'] == 'Título importado da entrada no MV'
+    rc = [{'desfeita_em': None, 'usuario_nome': 'Operador RC'}]
+    linhagem = dec.montar_linhagem(TITULO_MV, LOG_MV[:1], [], rc, [], [])
+    assert linhagem[0]['origem'] == 'receita_certa'
+    assert linhagem[0]['usuario_rc'] == 'Operador RC'
+    assert linhagem[0]['login_mv'] == 'RH000001'
+
+
+def test_linhagem_de_titulo_anterior_ao_log_usa_o_lancamento():
+    linhagem = dec.montar_linhagem(TITULO_MV, [], [], [], [], [])
+    assert len(linhagem) == 1
+    assert linhagem[0]['tipo'] == 'lancamento'
+    assert linhagem[0]['sem_hora'] is True
+    assert linhagem[0]['login_mv'] == 'RH000001'
+    assert linhagem[0]['usuario_nome'] == 'OPERADOR LANCAMENTO'
+
+
+def test_decisao_desfeita_entra_na_linhagem():
+    decisoes = [
+        {
+            'decidido_em': datetime(2026, 12, 20, 9),
+            'decidido_por_nome': 'Direção',
+            'data_pagamento': date(2026, 12, 22),
+            'valor': Decimal('10'),
+            'observacao': None,
+            'cancelado_em': datetime(2026, 12, 21, 9),
+            'cancelado_por_nome': 'Diretora 2',
+        }
+    ]
+    linhagem = dec.montar_linhagem(None, [], [], [], [], decisoes)
+    assert [e['tipo'] for e in linhagem] == ['decisao', 'decisao_cancelada']
+    assert linhagem[1]['usuario_rc'] == 'Diretora 2'
+
+
+def test_linhagem_le_o_log_da_conta_a_pagar_com_usuario():
+    sql = str(dec.SQL_LOG_MV)
+    assert 'dbamv.log_con_pag_con_rec' in sql
+    assert 'l.cd_conta = :conta' in sql
+    assert "l.tp_conta = 'P'" in sql
+    assert 'dbasgu.usuarios' in sql
+    assert 'cd_usuario_ins' in str(dec.SQL_TITULO_MV)
+
+
+def test_historico_traz_a_linhagem_e_isola_falha_do_log(monkeypatch):
+    def falha(*args):
+        raise dec.SQLAlchemyError('ORA-00942')
+
+    monkeypatch.setattr(dec, 'garantir_tabela', lambda s: None)
+    monkeypatch.setattr(dec, '_ler_alteracoes', lambda s, p: [])
+    monkeypatch.setattr(dec, '_ler_historico_mv', lambda o, p: [])
+    monkeypatch.setattr(dec, '_ler_motivos_mv', lambda o: MOTIVOS)
+    contas = []
+
+    def rc(session, parcela, conta):
+        contas.append(conta)
+        return [], [], []
+
+    monkeypatch.setattr(dec, '_ler_linhagem_rc', rc)
+    monkeypatch.setattr(
+        dec, '_ler_linhagem_mv', lambda o, p: (TITULO_MV, LOG_MV[:2])
+    )
+    resposta = dec.historico_de_vencimento(
+        227704, usuario(telas=['contas_pagar_operacao']), Sessao(), None
+    )
+    assert contas == [4827]
+    assert [e['tipo'] for e in resposta['linhagem']] == [
+        'lancamento',
+        'alteracao',
+    ]
+    assert resposta['linhagem_mv_indisponivel'] is False
+    # Falha só no log: as prorrogações e os motivos continuam.
+    monkeypatch.setattr(dec, '_ler_linhagem_mv', falha)
+    resposta = dec.historico_de_vencimento(
+        227704, usuario(telas=['contas_pagar_operacao']), Sessao(), None
+    )
+    assert resposta['linhagem_mv_indisponivel'] is True
+    assert resposta['historico_mv_indisponivel'] is False
+    assert resposta['motivos'] != []
+    assert contas[-1] is None
