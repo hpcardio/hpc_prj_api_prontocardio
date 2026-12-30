@@ -221,6 +221,8 @@ def test_historico_informa_login_mv_e_flag(monkeypatch):
     monkeypatch.setattr(dec, 'garantir_tabela', lambda s: None)
     monkeypatch.setattr(dec, '_ler_alteracoes', lambda s, p: [])
     monkeypatch.setattr(dec, '_ler_historico_mv', lambda o, p: [])
+    monkeypatch.setattr(dec, '_ler_linhagem_mv', lambda o, p: (None, []))
+    monkeypatch.setattr(dec, '_ler_linhagem_rc', lambda s, p, c: ([], [], []))
     monkeypatch.setattr(
         dec,
         '_ler_motivos_mv',

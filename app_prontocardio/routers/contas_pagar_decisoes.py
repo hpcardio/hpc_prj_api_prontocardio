@@ -25,6 +25,7 @@ o devido (títulos que vencem), o decidido e o realizado (baixas do MV).
 """
 
 import logging
+import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from http import HTTPStatus
@@ -394,11 +395,19 @@ def montar_titulos(linhas, pagamentos_manuais, tratamentos, marcas, hoje):
         original = _normalizar_data(row.get('vencimento_original'))
         tipo, recorrente = _tipo(row, marcas, eh_acordo(row))
         pagos = {}
+        pagamentos = []
         for pagamento in _pagamentos_mv(row.get('pagamentos_mv')):
             if not pagamento['data']:
                 continue
             dia = date.fromisoformat(pagamento['data'])
             pagos[dia] = pagos.get(dia, ZERO) + _decimal(pagamento['valor'])
+            # Data de pagamento/baixa de cada pagamento, para a pauta.
+            pagamentos.append({
+                'data': pagamento['data'],
+                'valor': pagamento['valor'],
+                'processo': pagamento['processo'],
+            })
+        pagamentos.sort(key=lambda p: p['data'])
         criticidade = classification({
             **tratamentos.get(codigo, {}),
             'sem_cadastro': row.get('codigo_fornecedor') is None,
@@ -432,6 +441,7 @@ def montar_titulos(linhas, pagamentos_manuais, tratamentos, marcas, hoje):
             'nivel_criticidade': criticidade['nivel_criticidade'],
             'criticidade_label': criticidade['criticidade_label'],
             'pagos': pagos,
+            'pagamentos': pagamentos,
         })
     return titulos
 
@@ -964,6 +974,357 @@ def juntar_historico(alteracoes, prorrogacoes_mv) -> list[dict]:
     return [{c: _texto(h.get(c)) for c in campos} for h in linhas]
 
 
+# ------------------------------------------------- linhagem do título
+
+# Título no MV: conta, número da parcela e quem incluiu (para títulos
+# antigos, anteriores ao log do MV).
+SQL_TITULO_MV = text("""
+SELECT i.cd_con_pag AS codigo_contas_pagar,
+       i.nr_parcela AS numero_parcela,
+       cp.dt_lancamento AS lancado_em,
+       cp.cd_usuario_ins AS login_mv,
+       u.nm_usuario AS usuario_nome,
+       cp.dt_importacao_mges AS importado_em
+  FROM dbamv.itcon_pag i
+  JOIN dbamv.con_pag cp ON cp.cd_con_pag = i.cd_con_pag
+  LEFT JOIN dbasgu.usuarios u ON u.cd_usuario = cp.cd_usuario_ins
+ WHERE i.cd_itcon_pag = :parcela
+""")
+
+# Log do contas a pagar no MV (triggers *_GRAVA_LOG): inclusão, alteração,
+# pagamento e cancelamento de pagamento, com data/hora e usuário.
+SQL_LOG_MV = text("""
+SELECT l.dt_modificacao AS em,
+       l.tp_modificacao AS tipo,
+       l.cd_usuario AS login_mv,
+       u.nm_usuario AS usuario_nome,
+       l.campos_modificados AS campos
+  FROM dbamv.log_con_pag_con_rec l
+  LEFT JOIN dbasgu.usuarios u ON u.cd_usuario = l.cd_usuario
+ WHERE l.cd_conta = :conta
+   AND l.tp_conta = 'P'
+""")
+
+TABELA_IMPORTACOES = f'{SCHEMA}.contas_pagar_importacoes'
+TABELA_BAIXAS = f'{SCHEMA}.contas_pagar_baixas'
+
+RE_PAGAMENTO = re.compile(
+    r'^(?P<cancelamento>Cancelamento do pagamento|Pagamento) '
+    r'(?P<codigo>\d+) da parcela (?P<parcela>\d+)\.',
+    re.IGNORECASE,
+)
+
+
+def _campo_do_log(campos: str, nome: str) -> str | None:
+    achado = re.search(re.escape(nome) + r':\s*([^;]*)', campos or '')
+    valor = achado.group(1).strip() if achado else ''
+    return valor or None
+
+
+def _data_do_log(valor: str | None) -> str | None:
+    """'28/12/26' ou '28/12/2026' -> '2026-12-28'."""
+    if not valor:
+        return None
+    for formato in ('%d/%m/%y', '%d/%m/%Y'):
+        try:
+            return datetime.strptime(valor, formato).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def _valor_do_log(valor: str | None) -> str | None:
+    if not valor:
+        return None
+    try:
+        return _serializar_decimal(Decimal(valor.replace(',', '.')))
+    except ArithmeticError:
+        return None
+
+
+def _depois_de_campos(campos: str) -> str:
+    _, _, resto = (campos or '').partition('Campos:')
+    return resto.strip().rstrip(';').strip()
+
+
+def _evento(tipo, em, descricao, **extra):
+    return {
+        'tipo': tipo,
+        'em': em,
+        'descricao': descricao,
+        'origem': 'mv',
+        'login_mv': None,
+        'usuario_nome': None,
+        'usuario_rc': None,
+        **extra,
+    }
+
+
+def _evento_de_inclusao(linha, quem, titulo_mv, importado_rc):
+    evento = _evento(
+        'lancamento',
+        linha['em'],
+        'Título lançado no MV',
+        documento=_campo_do_log(linha.get('campos'), 'Documento'),
+        **quem,
+    )
+    if (titulo_mv or {}).get('importado_em'):
+        evento['tipo'] = 'importacao'
+        evento['descricao'] = 'Título importado da entrada no MV'
+    if importado_rc is not None:
+        evento.update(
+            tipo='importacao',
+            descricao='Título importado pelo Receita Certa',
+            origem='receita_certa',
+            usuario_rc=importado_rc.get('usuario_nome'),
+        )
+    return evento
+
+
+def _evento_de_pagamento(linha, quem, achado, baixa_rc):
+    codigo = int(achado['codigo'])
+    if achado['cancelamento'].lower().startswith('cancelamento'):
+        return _evento(
+            'estorno',
+            linha['em'],
+            f'Pagamento {codigo} cancelado no MV',
+            codigo_pagamento=codigo,
+            **quem,
+        )
+    campos = linha.get('campos')
+    evento = _evento(
+        'baixa',
+        linha['em'],
+        f'Pagamento {codigo} baixado no MV',
+        codigo_pagamento=codigo,
+        data_pagamento=_data_do_log(_campo_do_log(campos, 'Dt. Pagamento')),
+        valor=_valor_do_log(_campo_do_log(campos, 'Vl. Pago')),
+        desconto=_valor_do_log(_campo_do_log(campos, 'Vl. Desconto')),
+        acrescimo=_valor_do_log(_campo_do_log(campos, 'Vl. Acréscimo')),
+        **quem,
+    )
+    rc = baixa_rc.get(codigo)
+    if rc is not None:
+        evento.update(
+            descricao=f'Pagamento {codigo} baixado pelo Receita Certa',
+            origem='receita_certa',
+            usuario_rc=rc.get('usuario_nome'),
+        )
+    return evento
+
+
+def _eventos_do_log(titulo_mv, log_mv, importacoes_rc, baixas_rc):
+    """Eventos do log do MV; o segundo valor diz se a inclusão apareceu."""
+    parcela = (titulo_mv or {}).get('numero_parcela')
+    parcela = int(parcela) if parcela is not None else None
+    importado_rc = next(
+        (i for i in importacoes_rc if i.get('desfeita_em') is None), None
+    )
+    baixa_rc = {
+        int(b['cd_pagcon_pag']): b
+        for b in baixas_rc
+        if b.get('cd_pagcon_pag') is not None
+    }
+    eventos, inclusao = [], False
+    for linha in log_mv:
+        campos = linha.get('campos') or ''
+        quem = {
+            'login_mv': linha.get('login_mv'),
+            'usuario_nome': linha.get('usuario_nome'),
+        }
+        achado = RE_PAGAMENTO.match(campos)
+        if campos.startswith('Conta inserida'):
+            inclusao = True
+            eventos.append(
+                _evento_de_inclusao(linha, quem, titulo_mv, importado_rc)
+            )
+        elif campos.startswith('Conta alterada'):
+            descricao = _depois_de_campos(campos) or 'Título alterado no MV'
+            eventos.append(
+                _evento('alteracao', linha['em'], descricao, **quem)
+            )
+        elif achado:
+            # Pagamento de outra parcela do mesmo título fica de fora.
+            if parcela is None or int(achado['parcela']) == parcela:
+                eventos.append(
+                    _evento_de_pagamento(linha, quem, achado, baixa_rc)
+                )
+        else:
+            eventos.append(
+                _evento('outro', linha['em'], campos[:300] or '—', **quem)
+            )
+    return eventos, inclusao
+
+
+def _evento_de_lancamento_antigo(titulo_mv):
+    """Título anterior ao log do MV: só a data de lançamento (sem hora)."""
+    importado = bool(titulo_mv.get('importado_em'))
+    return _evento(
+        'importacao' if importado else 'lancamento',
+        titulo_mv['lancado_em'],
+        'Título lançado no MV (data de lançamento, sem hora)',
+        login_mv=titulo_mv.get('login_mv'),
+        usuario_nome=titulo_mv.get('usuario_nome'),
+        sem_hora=True,
+    )
+
+
+def _eventos_de_vencimento(vencimentos):
+    return [
+        _evento(
+            'prorrogacao',
+            v.get('alterado_em'),
+            'Vencimento alterado'
+            + (f' · {v["motivo"]}' if v.get('motivo') else ''),
+            origem=v.get('origem') or 'mv',
+            login_mv=v.get('login_mv'),
+            usuario_nome=v.get('usuario_nome'),
+            vencimento_anterior=v.get('vencimento_anterior'),
+            vencimento_novo=v.get('vencimento_novo'),
+            justificativa=v.get('justificativa'),
+        )
+        for v in vencimentos
+    ]
+
+
+def _moeda_br(valor: Decimal) -> str:
+    """Decimal('50000') -> '50.000,00'."""
+    texto = f'{valor:,.2f}'
+    return texto.replace(',', '_').replace('.', ',').replace('_', '.')
+
+
+def _eventos_de_decisao(decisoes_rc):
+    eventos = []
+    for d in decisoes_rc:
+        dia = _normalizar_data(d['data_pagamento'])
+        valor = _moeda_br(_decimal(d['valor']))
+        eventos.append(
+            _evento(
+                'decisao',
+                d['decidido_em'],
+                f'Decisão "Pagar" em {dia.strftime("%d/%m/%Y")} · R$ {valor}',
+                origem='receita_certa',
+                usuario_rc=d.get('decidido_por_nome'),
+                observacao=d.get('observacao'),
+            )
+        )
+        if d.get('cancelado_em') is not None:
+            eventos.append(
+                _evento(
+                    'decisao_cancelada',
+                    d['cancelado_em'],
+                    'Decisão "Pagar" desfeita',
+                    origem='receita_certa',
+                    usuario_rc=d.get('cancelado_por_nome'),
+                )
+            )
+    return eventos
+
+
+def montar_linhagem(  # noqa: PLR0913
+    titulo_mv,
+    log_mv,
+    vencimentos,
+    importacoes_rc,
+    baixas_rc,
+    decisoes_rc,
+) -> list[dict]:
+    """Linha histórica do título, da inclusão até hoje (mais antigo antes).
+
+    Junta o log do MV (inclusão, alterações, baixas e estornos), as
+    alterações de vencimento (MV e Receita Certa) e o que o Receita Certa
+    fez no título (importação, baixa e decisões). Cada evento leva
+    data/hora, matrícula (login MV) e nome de quem fez.
+    """
+    eventos, inclusao = _eventos_do_log(
+        titulo_mv, log_mv, importacoes_rc, baixas_rc
+    )
+    if not inclusao and titulo_mv and titulo_mv.get('lancado_em'):
+        eventos.append(_evento_de_lancamento_antigo(titulo_mv))
+    eventos += _eventos_de_vencimento(vencimentos)
+    eventos += _eventos_de_decisao(decisoes_rc)
+    eventos.sort(key=lambda e: _data_hora(_quando(e['em'])))
+    return [
+        {chave: _texto(valor) for chave, valor in e.items()} for e in eventos
+    ]
+
+
+def _quando(valor):
+    if isinstance(valor, str):
+        try:
+            return datetime.fromisoformat(valor)
+        except ValueError:
+            return None
+    return valor
+
+
+def _ler_linhagem_mv(oracle, parcela: int):
+    titulo = oracle.execute(SQL_TITULO_MV, {'parcela': parcela}).mappings()
+    titulo = next(iter(titulo), None)
+    if titulo is None:
+        return None, []
+    titulo = dict(titulo)
+    log = oracle.execute(
+        SQL_LOG_MV, {'conta': int(titulo['codigo_contas_pagar'])}
+    ).mappings()
+    return titulo, [dict(row) for row in log]
+
+
+def _tabela_existe(session, tabela: str) -> bool:
+    return bool(
+        session.execute(
+            text('SELECT to_regclass(:tabela) IS NOT NULL'),
+            {'tabela': tabela},
+        ).scalar()
+    )
+
+
+def _ler_linhagem_rc(session, parcela: int, conta):
+    importacoes, baixas = [], []
+    if conta is not None and _tabela_existe(session, TABELA_IMPORTACOES):
+        importacoes = [
+            dict(r)
+            for r in session.execute(
+                text(f"""
+                SELECT r.concluido_em, r.cd_usuario_mv, r.desfeita_em,
+                       u.nome AS usuario_nome
+                  FROM {TABELA_IMPORTACOES} r
+                  LEFT JOIN {SCHEMA}.usuarios_api u ON u.id = r.usuario_id
+                 WHERE r.cd_con_pag = :conta AND r.status = 'importada'
+                 ORDER BY r.id DESC
+                """),
+                {'conta': int(conta)},
+            ).mappings()
+        ]
+    if _tabela_existe(session, TABELA_BAIXAS):
+        baixas = [
+            dict(r)
+            for r in session.execute(
+                text(f"""
+                SELECT b.cd_pagcon_pag, b.cd_usuario_mv, b.concluido_em,
+                       u.nome AS usuario_nome
+                  FROM {TABELA_BAIXAS} b
+                  LEFT JOIN {SCHEMA}.usuarios_api u ON u.id = b.usuario_id
+                 WHERE b.cd_itcon_pag = :parcela AND b.status = 'registrada'
+                """),
+                {'parcela': parcela},
+            ).mappings()
+        ]
+    decisoes = [
+        dict(r)
+        for r in session.execute(
+            text(f"""
+            SELECT decidido_em, decidido_por_nome, data_pagamento, valor,
+                   observacao, cancelado_em, cancelado_por_nome
+              FROM {TABELA}
+             WHERE codigo_parcela = :parcela
+            """),
+            {'parcela': parcela},
+        ).mappings()
+    ]
+    return importacoes, baixas, decisoes
+
+
 @router.get('/vencimentos/{codigo_parcela}')
 def historico_de_vencimento(
     codigo_parcela: int,
@@ -980,10 +1341,33 @@ def historico_de_vencimento(
     except SQLAlchemyError:
         # O histórico do Receita Certa abre mesmo sem o MV; a tela avisa.
         prorrogacoes, motivos, mv_indisponivel = [], [], True
+    titulo_mv, log_mv, linhagem_mv_indisponivel = None, [], mv_indisponivel
+    if not mv_indisponivel:
+        try:
+            titulo_mv, log_mv = _ler_linhagem_mv(oracle, codigo_parcela)
+        except SQLAlchemyError:
+            # Sem o log do MV, a linhagem mostra só o que o Receita Certa
+            # registrou e as alterações de vencimento.
+            logger.warning(
+                'Linhagem do título %s: log do MV indisponível',
+                codigo_parcela,
+                exc_info=True,
+            )
+            linhagem_mv_indisponivel = True
+    historico = juntar_historico(alteracoes, prorrogacoes)
+    importacoes, baixas, decisoes = _ler_linhagem_rc(
+        session,
+        codigo_parcela,
+        (titulo_mv or {}).get('codigo_contas_pagar'),
+    )
     return {
         'codigo_parcela': codigo_parcela,
-        'historico': juntar_historico(alteracoes, prorrogacoes),
+        'historico': historico,
         'historico_mv_indisponivel': mv_indisponivel,
+        'linhagem': montar_linhagem(
+            titulo_mv, log_mv, historico, importacoes, baixas, decisoes
+        ),
+        'linhagem_mv_indisponivel': linhagem_mv_indisponivel,
         'motivos': [
             {'codigo': int(m['codigo']), 'nome': m['nome']} for m in motivos
         ],
