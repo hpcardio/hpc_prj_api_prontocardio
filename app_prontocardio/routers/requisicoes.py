@@ -89,6 +89,10 @@ from app_prontocardio.services.nfse_nacional_pdf import (
     gerar_pdf_nfse_nacional,
     nota_nacional_da_nfse_xml,
 )
+from app_prontocardio.services.nfse_pdf_fortaleza import (
+    PdfIndisponivel,
+    baixar_pdf_oficial,
+)
 
 router = APIRouter(
     prefix='/app_glosas/requisicoes',
@@ -2968,10 +2972,9 @@ def consultar_pdf_nfse_externa(
     numero_nfse = _texto(nota.numero_nfse)
     codigo_verificacao = _texto(nota.codigo_verificacao_nfse)
     prestador_cnpj = _somente_digitos(nota.prestador_cnpj)
-    if (
-        not numero_nfse
-        or not codigo_verificacao
-        or len(prestador_cnpj) != TAMANHO_CNPJ
+    inscricao_municipal = _somente_digitos(nota.prestador_inscricao_municipal)
+    if not numero_nfse or not codigo_verificacao or not (
+        inscricao_municipal or len(prestador_cnpj) == TAMANHO_CNPJ
     ):
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT,
@@ -2981,12 +2984,31 @@ def consultar_pdf_nfse_externa(
             ),
         )
 
+    conteudo = None
+    if inscricao_municipal:
+        # Consulta pública pela inscrição municipal (a mesma do Fluxo do
+        # Contas a Receber): aceita o código de verificação de 7 dígitos
+        # gravado na nfse_xml, que a tela de validação por CNPJ passou a
+        # recusar ("deve ter 9 dígitos").
+        try:
+            conteudo = baixar_pdf_oficial(
+                numero_nfse,
+                codigo_verificacao,
+                inscricao_municipal,
+            )
+        except PdfIndisponivel as exc:
+            if len(prestador_cnpj) != TAMANHO_CNPJ:
+                raise HTTPException(
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    detail=str(exc),
+                ) from exc
     try:
-        conteudo = baixar_pdf_nfse_publica(
-            numero_nfse,
-            codigo_verificacao,
-            prestador_cnpj,
-        )
+        if conteudo is None:
+            conteudo = baixar_pdf_nfse_publica(
+                numero_nfse,
+                codigo_verificacao,
+                prestador_cnpj,
+            )
     except IssFortalezaNotaNaoEncontradaError as exc:
         raise HTTPException(
             status_code=HTTPStatus.NOT_FOUND,

@@ -477,3 +477,113 @@ def test_nota_nacional_cancelada_nao_gera_pdf(session, usuario_teste):
         )
 
     assert erro.value.status_code == HTTPStatus.CONFLICT
+
+
+def _inserir_nfse_iss(session, row_hash, **extra):
+    session.execute(
+        insert(NfseXml).values(
+            row_hash=row_hash,
+            numero_nfse='88',
+            codigo_verificacao_nfse='5427534',
+            cancelamento_codigo=None,
+            **extra,
+        )
+    )
+    session.commit()
+
+
+def test_pdf_do_iss_usa_a_consulta_pela_inscricao_municipal(
+    session,
+    usuario_teste,
+    monkeypatch,
+):
+    # A tela de validação por CNPJ recusa o código de 7 dígitos gravado na
+    # nfse_xml; a consulta pela inscrição municipal aceita.
+    _inserir_nfse_iss(
+        session,
+        'iss-inscricao',
+        prestador_cnpj='00000000000191',
+        prestador_inscricao_municipal='123.456',
+    )
+    chamadas = []
+    monkeypatch.setattr(
+        requisicoes,
+        'baixar_pdf_oficial',
+        lambda *args: chamadas.append(args) or b'%PDF-oficial',
+    )
+    monkeypatch.setattr(
+        requisicoes,
+        'baixar_pdf_nfse_publica',
+        lambda *_a: pytest.fail('não deve usar a validação por CNPJ'),
+    )
+
+    response = requisicoes.consultar_pdf_nfse_externa(
+        'iss-inscricao',
+        usuario_teste,
+        session,
+        download=False,
+    )
+
+    assert response.body == b'%PDF-oficial'
+    assert chamadas == [('88', '5427534', '123456')]
+    assert 'ISS%20Fortaleza' in response.headers['content-disposition']
+
+
+def test_pdf_do_iss_volta_para_a_validacao_por_cnpj_se_a_consulta_falhar(
+    session,
+    usuario_teste,
+    monkeypatch,
+):
+    _inserir_nfse_iss(
+        session,
+        'iss-fallback',
+        prestador_cnpj='00000000000191',
+        prestador_inscricao_municipal='123456',
+    )
+
+    def falha(*_a):
+        raise requisicoes.PdfIndisponivel('portal fora')
+
+    monkeypatch.setattr(requisicoes, 'baixar_pdf_oficial', falha)
+    monkeypatch.setattr(
+        requisicoes,
+        'baixar_pdf_nfse_publica',
+        lambda *_a: b'%PDF-validacao',
+    )
+
+    response = requisicoes.consultar_pdf_nfse_externa(
+        'iss-fallback',
+        usuario_teste,
+        session,
+        download=False,
+    )
+
+    assert response.body == b'%PDF-validacao'
+
+
+def test_pdf_do_iss_sem_cnpj_e_consulta_fora_devolve_503(
+    session,
+    usuario_teste,
+    monkeypatch,
+):
+    _inserir_nfse_iss(
+        session,
+        'iss-sem-cnpj',
+        prestador_cnpj=None,
+        prestador_inscricao_municipal='123456',
+    )
+
+    def falha(*_a):
+        raise requisicoes.PdfIndisponivel('portal fora')
+
+    monkeypatch.setattr(requisicoes, 'baixar_pdf_oficial', falha)
+
+    with pytest.raises(HTTPException) as erro:
+        requisicoes.consultar_pdf_nfse_externa(
+            'iss-sem-cnpj',
+            usuario_teste,
+            session,
+            download=False,
+        )
+
+    assert erro.value.status_code == HTTPStatus.SERVICE_UNAVAILABLE
