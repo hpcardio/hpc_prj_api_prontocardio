@@ -371,11 +371,24 @@ class StatusAcompanhamentoParticular(str, Enum):
     EMITIDA_DIRETAMENTE_ISS = 'EMITIDA_DIRETAMENTE_ISS'
     ERRO_EMISSAO = 'ERRO_EMISSAO'
     INATIVA = 'INATIVA'
+    AGUARDANDO_RECEBIMENTO = 'AGUARDANDO_RECEBIMENTO'
+    EMITIDA_AMBIENTE_NACIONAL = 'EMITIDA_AMBIENTE_NACIONAL'
+
+
+class OrigemNfseAcompanhamento(str, Enum):
+    AMBIENTE_NACIONAL = 'AMBIENTE_NACIONAL'
+    ISS_FORTALEZA = 'ISS_FORTALEZA'
+
+
+class OrigemRecebimentoMv(str, Enum):
+    TESOURARIA = 'TESOURARIA'
+    ADIANTAMENTO = 'ADIANTAMENTO'
 
 
 class ConvenioAcompanhamentoParticular(str, Enum):
     PARTICULAR = 'PARTICULAR'
     PRONTOREDE = 'PRONTOREDE'
+    PRONTO_CHECKUP = 'PRONTO_CHECKUP'
 
 
 class AcompanhamentoParticularFilter(BaseModel):
@@ -430,12 +443,18 @@ class AcompanhamentoParticularItem(BaseModel):
     codigo_verificacao_nfse: str | None = None
     valor_nfse: Decimal | None = None
     nfse_externa_row_hash: str | None = None
+    nfse_origem: OrigemNfseAcompanhamento | None = None
+    chave_acesso_nfse: str | None = None
     protocolo: str | None = None
     erro_emissao: str | None = None
     emissao_atualizada_em: datetime | None = None
     arquivo_disponivel: bool = False
     solicitada_em: datetime | None = None
     atualizada_em: datetime | None = None
+    recebido_mv: bool = False
+    recebimento_origem: OrigemRecebimentoMv | None = None
+    recebimento_data: datetime | None = None
+    recebimento_valor: Decimal | None = None
     solicitacao: SolicitacaoNotaWorkflowPublic | None = None
 
 

@@ -60,6 +60,25 @@ EMPRESA_CNPJ = '05613278000158'
 EMPRESA_RAZAO_SOCIAL = 'PRONTOCARDIO PRONTOATENDIMENTO CARDIOLOGICO LTDA'
 ATENDIMENTO_SEM_SOLICITACAO = 999999
 TOTAL_ATENDIMENTOS_ACOMPANHAMENTO = 2
+RECEBIMENTO_TESOURARIA = {
+    'origem': 'TESOURARIA',
+    'data': datetime(2026, 7, 29, 9, 40),
+    'valor': Decimal('120.00'),
+}
+
+
+@pytest.fixture(autouse=True)
+def _sem_recebimentos_mv(monkeypatch):
+    monkeypatch.setattr(
+        requisicoes,
+        '_consultar_recebimentos_mv',
+        lambda _session, _codigos: {},
+    )
+    monkeypatch.setattr(
+        requisicoes,
+        '_consultar_nfses_nacionais',
+        lambda _session, _cpfs: ([], None),
+    )
 
 
 def dados_atendimento():
@@ -97,7 +116,7 @@ def dados_atendimento():
     )
 
 
-def test_consulta_acompanhamento_inclui_particular_e_prontorede():
+def test_consulta_acompanhamento_inclui_os_tres_convenios():
     capturado = {}
 
     class ResultadoVazio:
@@ -124,13 +143,19 @@ def test_consulta_acompanhamento_inclui_particular_e_prontorede():
         tuple(valor)
         for valor in compilada.params.values()
         if isinstance(valor, (list, tuple))
-        and set(valor)
-        == {'PARTICULAR', 'PRONTOCARDIO REDE', 'PRONTOREDE'}
+        and 'PARTICULAR' in valor
     ]
 
     assert ' IN (__[POSTCOMPILE_' in str(compilada)
     assert convenios == [
-        ('PARTICULAR', 'PRONTOCARDIO REDE', 'PRONTOREDE')
+        (
+            'PARTICULAR',
+            'PRONTOCARDIO REDE',
+            'PRONTOREDE',
+            'PRONTO CHECK UP',
+            'PRONTO CHECKUP',
+            'PRONTOCHECKUP',
+        )
     ]
 
 
@@ -586,6 +611,13 @@ def test_acompanhamento_particular_cruza_atendimentos_com_solicitacoes(
     )
     monkeypatch.setattr(
         requisicoes,
+        '_consultar_recebimentos_mv',
+        lambda _session, _codigos: {
+            ATENDIMENTO_SEM_SOLICITACAO: RECEBIMENTO_TESOURARIA,
+        },
+    )
+    monkeypatch.setattr(
+        requisicoes,
         '_consultar_procedimentos_atendimentos',
         lambda codigos, _session: (
             {codigo: [] for codigo in codigos},
@@ -615,10 +647,7 @@ def test_acompanhamento_particular_cruza_atendimentos_com_solicitacoes(
         == TOTAL_ATENDIMENTOS_ACOMPANHAMENTO
     )
     assert response.resumo_diario[0].emitidas == 0
-    assert (
-        response.resumo_diario[0].pendentes
-        == TOTAL_ATENDIMENTOS_ACOMPANHAMENTO
-    )
+    assert response.resumo_diario[0].pendentes == 1
     assert response.resumo_diario[0].valor_total == Decimal('505.50')
     assert [
         paciente.inicial for paciente in response.resumo_diario[0].pacientes
@@ -628,17 +657,28 @@ def test_acompanhamento_particular_cruza_atendimentos_com_solicitacoes(
     assert response.atendimentos[0].solicitacao is not None
     assert response.atendimentos[0].solicitacao.id == solicitacao.id
     assert response.atendimentos[0].status == (
-        StatusAcompanhamentoParticular.PENDENTE_VALIDACAO
+        StatusAcompanhamentoParticular.AGUARDANDO_RECEBIMENTO
     )
+    assert response.atendimentos[0].recebido_mv is False
     assert response.atendimentos[1].solicitacao_id is None
     assert response.atendimentos[1].status == (
-        StatusAcompanhamentoParticular.SEM_SOLICITACAO
+        StatusAcompanhamentoParticular.PENDENTE_EMISSAO
+    )
+    assert response.atendimentos[1].recebido_mv is True
+    assert response.atendimentos[1].recebimento_origem == 'TESOURARIA'
+    assert response.atendimentos[1].recebimento_valor == Decimal('120.00')
+    assert response.atendimentos[1].recebimento_data == datetime(
+        2026, 7, 29, 9, 40
     )
     resumo = {
         item.status: item.quantidade for item in response.resumo_status
     }
-    assert resumo[StatusAcompanhamentoParticular.PENDENTE_VALIDACAO] == 1
-    assert resumo[StatusAcompanhamentoParticular.SEM_SOLICITACAO] == 1
+    assert (
+        resumo[StatusAcompanhamentoParticular.AGUARDANDO_RECEBIMENTO] == 1
+    )
+    assert resumo[StatusAcompanhamentoParticular.PENDENTE_EMISSAO] == 1
+    assert resumo[StatusAcompanhamentoParticular.PENDENTE_VALIDACAO] == 0
+    assert resumo[StatusAcompanhamentoParticular.SEM_SOLICITACAO] == 0
 
 
 def test_acompanhamento_particular_filtra_status_apos_cruzamento(
@@ -678,6 +718,14 @@ def test_acompanhamento_particular_filtra_status_apos_cruzamento(
         ],
     )
 
+    monkeypatch.setattr(
+        requisicoes,
+        '_consultar_recebimentos_mv',
+        lambda _session, _codigos: {
+            ATENDIMENTO_SEM_SOLICITACAO: RECEBIMENTO_TESOURARIA,
+        },
+    )
+
     response = requisicoes.acompanhar_atendimentos_particulares(
         usuario_teste,
         session,
@@ -685,7 +733,7 @@ def test_acompanhamento_particular_filtra_status_apos_cruzamento(
         AcompanhamentoParticularFilter(
             data_inicio=date(2026, 7, 29),
             data_fim=date(2026, 7, 29),
-            status=StatusAcompanhamentoParticular.SEM_SOLICITACAO,
+            status=StatusAcompanhamentoParticular.PENDENTE_EMISSAO,
             limit=1,
         ),
     )
@@ -703,11 +751,13 @@ def test_acompanhamento_particular_filtra_status_apos_cruzamento(
         for item in response.resumo_status
     }
     assert (
-        resumo[StatusAcompanhamentoParticular.SEM_SOLICITACAO].quantidade
+        resumo[StatusAcompanhamentoParticular.PENDENTE_EMISSAO].quantidade
         == 1
     )
     assert (
-        resumo[StatusAcompanhamentoParticular.PENDENTE_VALIDACAO].quantidade
+        resumo[
+            StatusAcompanhamentoParticular.AGUARDANDO_RECEBIMENTO
+        ].quantidade
         == 0
     )
     assert len(response.resumo_diario) == 1
