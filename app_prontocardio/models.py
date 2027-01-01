@@ -897,6 +897,10 @@ class NfseXml:
         init=False,
     )
     cancelamento_codigo: Mapped[str | None] = mapped_column(String, init=False)
+    # 'emissor_nacional/<chave>' nas notas lidas do Emissor Nacional; nelas
+    # ``xml_campos`` guarda os dados raspados da tela Visualizar.
+    arquivo_origem: Mapped[str | None] = mapped_column(String, init=False)
+    xml_campos: Mapped[str | None] = mapped_column(String, init=False)
 
 
 @table_registry.mapped_as_dataclass

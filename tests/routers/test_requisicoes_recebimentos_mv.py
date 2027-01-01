@@ -1,10 +1,13 @@
 # ruff: noqa: PLR2004
+import json
 from datetime import date, datetime
 from decimal import Decimal
+from http import HTTPStatus
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import insert
+from fastapi import HTTPException
+from sqlalchemy import insert, update
 from sqlalchemy.dialects import oracle
 
 from app_prontocardio.models import NfseXml
@@ -15,17 +18,6 @@ from app_prontocardio.schema import (
     OrigemRecebimentoMv,
     StatusAcompanhamentoParticular,
 )
-
-CONSULTAR_NFSES_NACIONAIS = requisicoes._consultar_nfses_nacionais
-
-
-@pytest.fixture(autouse=True)
-def _sem_nfse_nacional(monkeypatch):
-    monkeypatch.setattr(
-        requisicoes,
-        '_consultar_nfses_nacionais',
-        lambda _session, _cpfs: ([], None),
-    )
 
 
 class _Resultado:
@@ -296,23 +288,6 @@ def test_nota_localizada_pelo_valor_recebido_no_mv(
     assert response.resumo_diario[0].pendentes == 1
 
 
-def _nota_nacional(chave, cpf, valor, data_hora):
-    return SimpleNamespace(
-        origem=OrigemNfseAcompanhamento.AMBIENTE_NACIONAL,
-        row_hash=chave,
-        chave_acesso=chave,
-        numero_nfse='1234',
-        codigo_verificacao_nfse=None,
-        prestador_cnpj='00000000000191',
-        prestador_razao_social='EMPRESA FICTICIA LTDA',
-        tomador_cpf=cpf,
-        tomador_cnpj=None,
-        valor_servicos=Decimal(valor),
-        valor_liquido_nfse=Decimal(valor),
-        data_hora=data_hora,
-    )
-
-
 def _atendimento(codigo, cpf, valor, hora):
     return {
         'codigo_atendimento': codigo,
@@ -329,47 +304,56 @@ def _atendimento(codigo, cpf, valor, hora):
     }
 
 
-def test_nota_do_ambiente_nacional_tem_prioridade_e_iss_so_vale_antes(
+CHAVE_NACIONAL = '2304400' + '9' * 41 + 'AB'
+
+
+def _inserir_nfse_xml(session, row_hash, cpf, valor, data_hora, **extra):
+    session.execute(
+        insert(NfseXml).values(
+            row_hash=row_hash,
+            data_hora=data_hora,
+            numero_nfse=extra.pop('numero_nfse', '555'),
+            prestador_cnpj='00000000000191',
+            tomador_cpf=cpf,
+            valor_servicos=valor,
+            valor_liquido_nfse=valor,
+            cancelamento_codigo=None,
+            **extra,
+        )
+    )
+
+
+def test_nota_do_ambiente_nacional_vem_da_mesma_nfse_xml_do_iss(
     session,
     usuario_teste,
     monkeypatch,
 ):
-    # ISS: uma nota antes do início da base nacional (vale) e outra
-    # depois (ignorada: a mesma nota já está no Nacional).
-    for row_hash, data_hora, cpf in (
-        ('iss-antiga', datetime(2026, 11, 20, 10, 0), '22233344455'),
-        ('iss-recente', datetime(2026, 12, 29, 11, 0), '33344455566'),
-    ):
-        session.execute(
-            insert(NfseXml).values(
-                row_hash=row_hash,
-                data_hora=data_hora,
-                numero_nfse='555',
-                codigo_verificacao_nfse='ABC',
-                prestador_cnpj='00000000000191',
-                tomador_cpf=cpf,
-                valor_servicos='90.00',
-                valor_liquido_nfse='90.00',
-                cancelamento_codigo=None,
-            )
-        )
-    session.commit()
-    chave = '2304400' + '9' * 41 + 'AB'
-    monkeypatch.setattr(
-        requisicoes,
-        '_consultar_nfses_nacionais',
-        lambda _session, _cpfs: (
-            [
-                _nota_nacional(
-                    chave,
-                    '11122233344',
-                    '150.00',
-                    datetime(2026, 12, 29, 12, 0),
-                )
-            ],
-            datetime(2026, 12, 1, 0, 0),
-        ),
+    _inserir_nfse_xml(
+        session,
+        'nacional-1',
+        '11122233344',
+        '150.00',
+        datetime(2026, 12, 29, 12, 0),
+        numero_nfse='1234',
+        codigo_verificacao_nfse=None,
+        arquivo_origem=f'emissor_nacional/{CHAVE_NACIONAL}',
+        xml_campos=json.dumps({
+            'origem': 'emissor_nacional',
+            'chave_acesso': CHAVE_NACIONAL,
+            'situacao_nfse': 'gerada',
+            'abas': {},
+        }),
     )
+    _inserir_nfse_xml(
+        session,
+        'iss-1',
+        '22233344455',
+        '90.00',
+        datetime(2026, 12, 29, 11, 0),
+        codigo_verificacao_nfse='ABC',
+        arquivo_origem='nfse_202612.xml',
+    )
+    session.commit()
     monkeypatch.setattr(
         requisicoes,
         '_consultar_recebimentos_mv',
@@ -395,76 +379,101 @@ def test_nota_do_ambiente_nacional_tem_prioridade_e_iss_so_vale_antes(
         ),
     )
 
-    nacional, historico_iss, sem_nota = response.atendimentos
+    nacional, iss, sem_nota = response.atendimentos
     assert nacional.status == (
         StatusAcompanhamentoParticular.EMITIDA_AMBIENTE_NACIONAL
     )
     assert nacional.nfse_origem == OrigemNfseAcompanhamento.AMBIENTE_NACIONAL
-    assert nacional.chave_acesso_nfse == chave
+    assert nacional.chave_acesso_nfse == CHAVE_NACIONAL
     assert nacional.numero_nfse == '1234'
-    assert nacional.nfse_externa_row_hash is None
-    assert nacional.arquivo_disponivel is False
-    assert historico_iss.status == (
-        StatusAcompanhamentoParticular.EMITIDA_DIRETAMENTE_ISS
-    )
-    assert historico_iss.nfse_origem == OrigemNfseAcompanhamento.ISS_FORTALEZA
-    assert historico_iss.nfse_externa_row_hash == 'iss-antiga'
+    assert nacional.nfse_externa_row_hash == 'nacional-1'
+    assert nacional.arquivo_disponivel is True
+    assert iss.status == StatusAcompanhamentoParticular.EMITIDA_DIRETAMENTE_ISS
+    assert iss.nfse_origem == OrigemNfseAcompanhamento.ISS_FORTALEZA
+    assert iss.nfse_externa_row_hash == 'iss-1'
+    assert iss.chave_acesso_nfse is None
     assert sem_nota.status == (
         StatusAcompanhamentoParticular.AGUARDANDO_RECEBIMENTO
     )
     assert response.resumo_diario[0].emitidas == 2
 
 
-class _PostgresFalso:
-    def __init__(self, existe, inicio, linhas):
-        self.respostas = [existe, inicio]
-        self.linhas = linhas
-        self.consultas = []
-
-    def execute(self, consulta, params=None):
-        self.consultas.append((str(consulta), params))
-        if params is not None:
-            return _Resultado(self.linhas)
-        return SimpleNamespace(scalar=lambda: self.respostas.pop(0))
-
-
-def test_sem_tabela_nacional_segue_so_com_o_iss():
-    postgres = _PostgresFalso(existe=False, inicio=None, linhas=[])
-
-    assert CONSULTAR_NFSES_NACIONAIS(postgres, {'11122233344'}) == ([], None)
-    assert len(postgres.consultas) == 1
-
-
-def test_consulta_nacional_usa_so_notas_geradas_do_cpf():
-    inicio = datetime(2026, 12, 1, 3, 0)
-    postgres = _PostgresFalso(
-        existe=True,
-        inicio=inicio,
-        linhas=[
-            {
-                'chave_acesso': 'C' * 50,
-                'numero_nfse': '77',
-                'prestador_cnpj': '00000000000191',
-                'prestador_razao_social': 'EMPRESA FICTICIA LTDA',
-                'tomador_cnpj': '11122233344',
-                'valor_servicos': Decimal('150.00'),
-                'valor_liquido_nfse': Decimal('150.00'),
-                'data_hora': datetime(2026, 12, 29, 12, 0),
-            }
-        ],
+def test_pdf_da_nota_nacional_e_montado_com_os_dados_raspados(
+    session,
+    usuario_teste,
+    monkeypatch,
+):
+    _inserir_nfse_xml(
+        session,
+        'nacional-pdf',
+        '11122233344',
+        '150.00',
+        datetime(2026, 12, 29, 12, 0),
+        numero_nfse='1234',
+        arquivo_origem=f'emissor_nacional/{CHAVE_NACIONAL}',
+        xml_campos=json.dumps({
+            'situacao_nfse': 'gerada',
+            'abas': {'nfse': {}},
+        }),
+    )
+    session.commit()
+    geradas = []
+    monkeypatch.setattr(
+        requisicoes,
+        'gerar_pdf_nfse_nacional',
+        lambda nota: geradas.append(nota) or b'%PDF-nacional',
+    )
+    monkeypatch.setattr(
+        requisicoes,
+        'baixar_pdf_nfse_publica',
+        lambda *_a: pytest.fail('não deve ir ao ISS'),
     )
 
-    notas, inicio_base = CONSULTAR_NFSES_NACIONAIS(postgres, {'11122233344'})
+    response = requisicoes.consultar_pdf_nfse_externa(
+        'nacional-pdf',
+        usuario_teste,
+        session,
+        download=True,
+    )
 
-    assert inicio_base == inicio
-    assert [(n.chave_acesso, n.tomador_cpf, n.origem) for n in notas] == [
-        (
-            'C' * 50,
-            '11122233344',
-            OrigemNfseAcompanhamento.AMBIENTE_NACIONAL,
-        )
+    assert response.body == b'%PDF-nacional'
+    assert geradas == [
+        {
+            'abas': {'nfse': {}},
+            'chave_acesso': CHAVE_NACIONAL,
+            'numero_nfse': '1234',
+            'situacao_nfse': 'gerada',
+        }
     ]
-    sql, params = postgres.consultas[-1]
-    assert "situacao_nfse = 'gerada'" in sql
-    assert 'nfse_nacional_emitidas' in sql
-    assert params == {'documentos': ['11122233344']}
+    disposicao = response.headers['content-disposition']
+    assert disposicao.startswith('attachment;')
+    assert 'nfse-nacional-1234.pdf' in disposicao
+    assert 'Emissor%20Nacional' in disposicao
+
+
+def test_nota_nacional_cancelada_nao_gera_pdf(session, usuario_teste):
+    _inserir_nfse_xml(
+        session,
+        'nacional-cancelada',
+        '11122233344',
+        '150.00',
+        datetime(2026, 12, 29, 12, 0),
+        arquivo_origem=f'emissor_nacional/{CHAVE_NACIONAL}',
+        xml_campos='{}',
+    )
+    session.execute(
+        update(NfseXml)
+        .where(NfseXml.row_hash == 'nacional-cancelada')
+        .values(cancelamento_codigo='CANCELADA')
+    )
+    session.commit()
+
+    with pytest.raises(HTTPException) as erro:
+        requisicoes.consultar_pdf_nfse_externa(
+            'nacional-cancelada',
+            usuario_teste,
+            session,
+            download=False,
+        )
+
+    assert erro.value.status_code == HTTPStatus.CONFLICT

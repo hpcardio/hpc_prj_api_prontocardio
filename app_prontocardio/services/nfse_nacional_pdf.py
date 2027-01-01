@@ -18,6 +18,7 @@ Tributos). Cada campo é procurado primeiro no atual.
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
@@ -429,6 +430,31 @@ def _complementares(abas: dict) -> Table:
             textos.append(f'{rotulo}: {valor}')
     corpo = '\n'.join(t for t in textos if t) or '-'
     return _bloco('INFORMAÇÕES COMPLEMENTARES', [[None], [(_p(corpo, _VALOR), 4)]])
+
+
+ORIGEM_NFSE_XML_NACIONAL = 'emissor_nacional/'
+
+
+def nota_nacional_da_nfse_xml(
+    arquivo_origem: str | None, xml_campos: str | None, numero_nfse: str | None = None,
+) -> dict[str, Any] | None:
+    """Linha de ``nfse_xml`` gravada pela DAG do Emissor Nacional -> ``nota``
+    de :func:`gerar_pdf_nfse_nacional`. ``None`` para as notas do ISS."""
+    origem = str(arquivo_origem or '')
+    if not origem.startswith(ORIGEM_NFSE_XML_NACIONAL):
+        return None
+    try:
+        campos = json.loads(xml_campos or '{}')
+    except (TypeError, ValueError):
+        campos = {}
+    if not isinstance(campos, dict):
+        campos = {}
+    return {
+        'abas': campos.get('abas') or {},
+        'chave_acesso': campos.get('chave_acesso') or origem[len(ORIGEM_NFSE_XML_NACIONAL):],
+        'numero_nfse': numero_nfse,
+        'situacao_nfse': campos.get('situacao_nfse') or 'gerada',
+    }
 
 
 def gerar_pdf_nfse_nacional(nota: dict[str, Any], *, gerado_em: datetime | None = None) -> bytes:  # noqa: ARG001, PLR0915

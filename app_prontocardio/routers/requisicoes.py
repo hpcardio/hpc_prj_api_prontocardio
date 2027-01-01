@@ -3,7 +3,6 @@ import re
 from datetime import datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from http import HTTPStatus
-from types import SimpleNamespace
 from typing import Annotated
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -84,6 +83,11 @@ from app_prontocardio.services.iss_fortaleza import (
     IssFortalezaIndisponivelError,
     IssFortalezaNotaNaoEncontradaError,
     baixar_pdf_nfse_publica,
+)
+from app_prontocardio.services.nfse_nacional_pdf import (
+    ORIGEM_NFSE_XML_NACIONAL,
+    gerar_pdf_nfse_nacional,
+    nota_nacional_da_nfse_xml,
 )
 
 router = APIRouter(
@@ -640,76 +644,22 @@ def _numero_nfse_normalizado(value) -> str:
     return numero.lstrip('0') or ('0' if numero else '')
 
 
-# NFS-e emitidas lidas no Emissor Nacional pela DAG
-# extracao_nfse_nacional_emitidas. É a fonte das notas do acompanhamento; o
-# nfse_xml (ISS Fortaleza) só vale para notas anteriores à primeira nota
-# extraída do Nacional, para cobrir o histórico sem contar a mesma nota duas
-# vezes.
-TABELA_NFSE_NACIONAL_EMITIDAS = (
-    f'{NfseXml.__table__.schema}.nfse_nacional_emitidas'
-)
-SQL_TABELA_NFSE_NACIONAL_EMITIDAS = text(
-    f"SELECT to_regclass('{TABELA_NFSE_NACIONAL_EMITIDAS}') IS NOT NULL"
-)
-SQL_INICIO_NFSE_NACIONAL_EMITIDAS = text(
-    f'SELECT MIN(data_hora) FROM {TABELA_NFSE_NACIONAL_EMITIDAS}'
-)
-SQL_NFSE_NACIONAL_EMITIDAS = text(
-    f"""
-    SELECT chave_acesso, numero_nfse, prestador_cnpj,
-           prestador_razao_social, tomador_cnpj, valor_servicos,
-           valor_liquido_nfse, data_hora
-      FROM {TABELA_NFSE_NACIONAL_EMITIDAS}
-     WHERE tomador_cnpj IN :documentos
-       AND situacao_nfse = 'gerada'
-       AND numero_nfse IS NOT NULL
-    """
-).bindparams(bindparam('documentos', expanding=True))
+def _nota_nacional(nota: NfseXml) -> dict | None:
+    """Dados raspados do Emissor Nacional, quando a linha veio de lá."""
+    return nota_nacional_da_nfse_xml(
+        nota.arquivo_origem,
+        nota.xml_campos,
+        nota.numero_nfse,
+    )
 
 
-def _consultar_nfses_nacionais(
-    session_postgres: Session,
-    cpfs: set[str],
-) -> tuple[list[SimpleNamespace], datetime | None]:
-    """Notas emitidas no Ambiente Nacional para os CPFs e o início da base.
-
-    Sem a tabela (DAG ainda não rodou), devolve ``([], None)`` e o
-    acompanhamento continua só com o ISS.
-    """
-    if not session_postgres.execute(
-        SQL_TABELA_NFSE_NACIONAL_EMITIDAS
-    ).scalar():
-        return [], None
-    inicio = session_postgres.execute(
-        SQL_INICIO_NFSE_NACIONAL_EMITIDAS
-    ).scalar()
-    if not cpfs:
-        return [], inicio
-    notas = [
-        SimpleNamespace(
-            origem=OrigemNfseAcompanhamento.AMBIENTE_NACIONAL,
-            row_hash=linha['chave_acesso'],
-            chave_acesso=linha['chave_acesso'],
-            numero_nfse=linha['numero_nfse'],
-            codigo_verificacao_nfse=None,
-            prestador_cnpj=linha['prestador_cnpj'],
-            prestador_razao_social=linha['prestador_razao_social'],
-            tomador_cpf=linha['tomador_cnpj'],
-            tomador_cnpj=None,
-            valor_servicos=linha['valor_servicos'],
-            valor_liquido_nfse=linha['valor_liquido_nfse'],
-            data_hora=linha['data_hora'],
-        )
-        for linha in session_postgres.execute(
-            SQL_NFSE_NACIONAL_EMITIDAS,
-            {'documentos': sorted(cpfs)},
-        ).mappings()
-    ]
-    return notas, inicio
-
-
-def _origem_nfse(nota) -> OrigemNfseAcompanhamento:
-    return getattr(nota, 'origem', OrigemNfseAcompanhamento.ISS_FORTALEZA)
+def _origem_nfse(nota: NfseXml) -> OrigemNfseAcompanhamento:
+    # As emitidas do Emissor Nacional (DAG extracao_nfse_nacional_emitidas)
+    # ficam na mesma nfse_xml do ISS, com arquivo_origem emissor_nacional/.
+    origem = getattr(nota, 'arquivo_origem', None) or ''
+    if str(origem).startswith(ORIGEM_NFSE_XML_NACIONAL):
+        return OrigemNfseAcompanhamento.AMBIENTE_NACIONAL
+    return OrigemNfseAcompanhamento.ISS_FORTALEZA
 
 
 def _consultar_nfses_externas_por_atendimento(  # noqa: PLR0912, PLR0915
@@ -733,11 +683,7 @@ def _consultar_nfses_externas_por_atendimento(  # noqa: PLR0912, PLR0915
     if not cpfs:
         return {}
 
-    notas_nacionais, inicio_nacional = _consultar_nfses_nacionais(
-        session_postgres,
-        cpfs,
-    )
-    filtros_iss = [
+    filtros = [
         or_(
             NfseXml.tomador_cpf.in_(cpfs),
             NfseXml.tomador_cnpj.in_(cpfs),
@@ -748,12 +694,7 @@ def _consultar_nfses_externas_por_atendimento(  # noqa: PLR0912, PLR0915
             NfseXml.cancelamento_codigo == '',
         ),
     ]
-    if inicio_nacional is not None:
-        filtros_iss.append(NfseXml.data_hora < inicio_nacional)
-    notas = [
-        *notas_nacionais,
-        *session_postgres.scalars(select(NfseXml).where(*filtros_iss)).all(),
-    ]
+    notas = session_postgres.scalars(select(NfseXml).where(*filtros)).all()
     if not notas:
         return {}
 
@@ -971,6 +912,11 @@ def acompanhar_atendimentos_particulares(  # noqa: PLR0912, PLR0915
         nfse_do_iss = (
             origem_nfse == OrigemNfseAcompanhamento.ISS_FORTALEZA
         )
+        nota_nacional = (
+            _nota_nacional(nfse_externa)
+            if origem_nfse == OrigemNfseAcompanhamento.AMBIENTE_NACIONAL
+            else None
+        )
         atendimentos.append(
             AcompanhamentoParticularItem(
                 **atendimento,
@@ -1028,12 +974,12 @@ def acompanhar_atendimentos_particulares(  # noqa: PLR0912, PLR0915
                     )
                 ),
                 nfse_externa_row_hash=(
-                    nfse_externa.row_hash if nfse_do_iss else None
+                    nfse_externa.row_hash if emissao_externa else None
                 ),
                 nfse_origem=origem_nfse,
                 chave_acesso_nfse=(
-                    getattr(nfse_externa, 'chave_acesso', None)
-                    if emissao_externa
+                    nota_nacional['chave_acesso']
+                    if nota_nacional is not None
                     else None
                 ),
                 protocolo=(
@@ -1052,7 +998,8 @@ def acompanhar_atendimentos_particulares(  # noqa: PLR0912, PLR0915
                     )
                 ),
                 arquivo_disponivel=bool(
-                    (
+                    nota_nacional is not None
+                    or (
                         nfse_do_iss
                         and nfse_externa.numero_nfse
                         and nfse_externa.codigo_verificacao_nfse
@@ -3005,6 +2952,19 @@ def consultar_pdf_nfse_externa(
             detail='A NFS-e externa está cancelada.',
         )
 
+    nota_nacional = _nota_nacional(nota)
+    if nota_nacional is not None:
+        # O Emissor Nacional só entrega o DANFSe com captcha: o PDF é montado
+        # com os dados raspados da tela Visualizar.
+        return _resposta_pdf_nfse_externa(
+            gerar_pdf_nfse_nacional(nota_nacional),
+            _texto(nota.numero_nfse),
+            row_hash,
+            'Emissor Nacional',
+            'nfse-nacional',
+            download=download,
+        )
+
     numero_nfse = _texto(nota.numero_nfse)
     codigo_verificacao = _texto(nota.codigo_verificacao_nfse)
     prestador_cnpj = _somente_digitos(nota.prestador_cnpj)
@@ -3038,15 +2998,32 @@ def consultar_pdf_nfse_externa(
             detail=str(exc),
         ) from exc
 
+    return _resposta_pdf_nfse_externa(
+        conteudo,
+        numero_nfse,
+        row_hash,
+        'ISS Fortaleza',
+        'nfse-iss',
+        download=download,
+    )
+
+
+def _resposta_pdf_nfse_externa(  # noqa: PLR0913
+    conteudo: bytes,
+    numero_nfse: str | None,
+    row_hash: str,
+    fonte: str,
+    prefixo: str,
+    *,
+    download: bool,
+) -> Response:
     identificador = ''.join(
         caractere
-        for caractere in numero_nfse
+        for caractere in (numero_nfse or '')
         if caractere.isalnum() or caractere in '-_'
     )[:80]
-    nome_arquivo = (
-        f'NFS-e {identificador or row_hash[:12]} - ISS Fortaleza.pdf'
-    )
-    fallback = f'nfse-iss-{identificador or row_hash[:12]}.pdf'
+    nome_arquivo = f'NFS-e {identificador or row_hash[:12]} - {fonte}.pdf'
+    fallback = f'{prefixo}-{identificador or row_hash[:12]}.pdf'
     disposicao = 'attachment' if download else 'inline'
     return Response(
         content=conteudo,
