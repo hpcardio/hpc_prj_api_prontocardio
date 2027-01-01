@@ -3,6 +3,7 @@ import re
 from datetime import datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from http import HTTPStatus
+from types import SimpleNamespace
 from typing import Annotated
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -51,6 +52,7 @@ from app_prontocardio.schema import (
     EmpresaEmissoraUpdate,
     EmpresasEmissorasList,
     LoteEmissaoNfsePublic,
+    OrigemNfseAcompanhamento,
     OrigemRecebimentoMv,
     ProcedimentoAtendimentoPublic,
     SolicitacaoAtendimentoHistoricoPublic,
@@ -117,6 +119,7 @@ TAMANHO_CNPJ = 14
 STATUS_NFSE_EMITIDA_ACOMPANHAMENTO = {
     StatusAcompanhamentoParticular.EMITIDA,
     StatusAcompanhamentoParticular.EMITIDA_DIRETAMENTE_ISS,
+    StatusAcompanhamentoParticular.EMITIDA_AMBIENTE_NACIONAL,
 }
 
 
@@ -526,6 +529,11 @@ def _status_pendencia_emissao(
     if status_solicitacao == StatusAcompanhamentoParticular.EMITIDA:
         return StatusAcompanhamentoParticular.EMITIDA
     if nfse_externa is not None:
+        if (
+            _origem_nfse(nfse_externa)
+            == OrigemNfseAcompanhamento.AMBIENTE_NACIONAL
+        ):
+            return StatusAcompanhamentoParticular.EMITIDA_AMBIENTE_NACIONAL
         return StatusAcompanhamentoParticular.EMITIDA_DIRETAMENTE_ISS
     if recebimento is not None:
         return StatusAcompanhamentoParticular.PENDENTE_EMISSAO
@@ -632,6 +640,78 @@ def _numero_nfse_normalizado(value) -> str:
     return numero.lstrip('0') or ('0' if numero else '')
 
 
+# NFS-e emitidas lidas no Emissor Nacional pela DAG
+# extracao_nfse_nacional_emitidas. É a fonte das notas do acompanhamento; o
+# nfse_xml (ISS Fortaleza) só vale para notas anteriores à primeira nota
+# extraída do Nacional, para cobrir o histórico sem contar a mesma nota duas
+# vezes.
+TABELA_NFSE_NACIONAL_EMITIDAS = (
+    f'{NfseXml.__table__.schema}.nfse_nacional_emitidas'
+)
+SQL_TABELA_NFSE_NACIONAL_EMITIDAS = text(
+    f"SELECT to_regclass('{TABELA_NFSE_NACIONAL_EMITIDAS}') IS NOT NULL"
+)
+SQL_INICIO_NFSE_NACIONAL_EMITIDAS = text(
+    f'SELECT MIN(data_hora) FROM {TABELA_NFSE_NACIONAL_EMITIDAS}'
+)
+SQL_NFSE_NACIONAL_EMITIDAS = text(
+    f"""
+    SELECT chave_acesso, numero_nfse, prestador_cnpj,
+           prestador_razao_social, tomador_cnpj, valor_servicos,
+           valor_liquido_nfse, data_hora
+      FROM {TABELA_NFSE_NACIONAL_EMITIDAS}
+     WHERE tomador_cnpj IN :documentos
+       AND situacao_nfse = 'gerada'
+       AND numero_nfse IS NOT NULL
+    """
+).bindparams(bindparam('documentos', expanding=True))
+
+
+def _consultar_nfses_nacionais(
+    session_postgres: Session,
+    cpfs: set[str],
+) -> tuple[list[SimpleNamespace], datetime | None]:
+    """Notas emitidas no Ambiente Nacional para os CPFs e o início da base.
+
+    Sem a tabela (DAG ainda não rodou), devolve ``([], None)`` e o
+    acompanhamento continua só com o ISS.
+    """
+    if not session_postgres.execute(
+        SQL_TABELA_NFSE_NACIONAL_EMITIDAS
+    ).scalar():
+        return [], None
+    inicio = session_postgres.execute(
+        SQL_INICIO_NFSE_NACIONAL_EMITIDAS
+    ).scalar()
+    if not cpfs:
+        return [], inicio
+    notas = [
+        SimpleNamespace(
+            origem=OrigemNfseAcompanhamento.AMBIENTE_NACIONAL,
+            row_hash=linha['chave_acesso'],
+            chave_acesso=linha['chave_acesso'],
+            numero_nfse=linha['numero_nfse'],
+            codigo_verificacao_nfse=None,
+            prestador_cnpj=linha['prestador_cnpj'],
+            prestador_razao_social=linha['prestador_razao_social'],
+            tomador_cpf=linha['tomador_cnpj'],
+            tomador_cnpj=None,
+            valor_servicos=linha['valor_servicos'],
+            valor_liquido_nfse=linha['valor_liquido_nfse'],
+            data_hora=linha['data_hora'],
+        )
+        for linha in session_postgres.execute(
+            SQL_NFSE_NACIONAL_EMITIDAS,
+            {'documentos': sorted(cpfs)},
+        ).mappings()
+    ]
+    return notas, inicio
+
+
+def _origem_nfse(nota) -> OrigemNfseAcompanhamento:
+    return getattr(nota, 'origem', OrigemNfseAcompanhamento.ISS_FORTALEZA)
+
+
 def _consultar_nfses_externas_por_atendimento(  # noqa: PLR0912, PLR0915
     atendimentos: list[dict],
     solicitacoes_por_atendimento: dict[int, tuple],
@@ -653,19 +733,27 @@ def _consultar_nfses_externas_por_atendimento(  # noqa: PLR0912, PLR0915
     if not cpfs:
         return {}
 
-    notas = session_postgres.scalars(
-        select(NfseXml).where(
-            or_(
-                NfseXml.tomador_cpf.in_(cpfs),
-                NfseXml.tomador_cnpj.in_(cpfs),
-            ),
-            NfseXml.numero_nfse.is_not(None),
-            or_(
-                NfseXml.cancelamento_codigo.is_(None),
-                NfseXml.cancelamento_codigo == '',
-            ),
-        )
-    ).all()
+    notas_nacionais, inicio_nacional = _consultar_nfses_nacionais(
+        session_postgres,
+        cpfs,
+    )
+    filtros_iss = [
+        or_(
+            NfseXml.tomador_cpf.in_(cpfs),
+            NfseXml.tomador_cnpj.in_(cpfs),
+        ),
+        NfseXml.numero_nfse.is_not(None),
+        or_(
+            NfseXml.cancelamento_codigo.is_(None),
+            NfseXml.cancelamento_codigo == '',
+        ),
+    ]
+    if inicio_nacional is not None:
+        filtros_iss.append(NfseXml.data_hora < inicio_nacional)
+    notas = [
+        *notas_nacionais,
+        *session_postgres.scalars(select(NfseXml).where(*filtros_iss)).all(),
+    ]
     if not notas:
         return {}
 
@@ -706,7 +794,7 @@ def _consultar_nfses_externas_por_atendimento(  # noqa: PLR0912, PLR0915
             continue
         notas_por_chave.setdefault((cpf, valor), []).append(nota)
 
-    correspondencias = {}
+    correspondencias: dict = {}
     for atendimento in sorted(
         atendimentos,
         key=lambda item: (
@@ -873,9 +961,15 @@ def acompanhar_atendimentos_particulares(  # noqa: PLR0912, PLR0915
             nfse_externa,
             recebimento,
         )
-        emissao_externa = (
-            status
-            == StatusAcompanhamentoParticular.EMITIDA_DIRETAMENTE_ISS
+        emissao_externa = status in {
+            StatusAcompanhamentoParticular.EMITIDA_DIRETAMENTE_ISS,
+            StatusAcompanhamentoParticular.EMITIDA_AMBIENTE_NACIONAL,
+        }
+        origem_nfse = (
+            _origem_nfse(nfse_externa) if emissao_externa else None
+        )
+        nfse_do_iss = (
+            origem_nfse == OrigemNfseAcompanhamento.ISS_FORTALEZA
         )
         atendimentos.append(
             AcompanhamentoParticularItem(
@@ -934,7 +1028,13 @@ def acompanhar_atendimentos_particulares(  # noqa: PLR0912, PLR0915
                     )
                 ),
                 nfse_externa_row_hash=(
-                    nfse_externa.row_hash if emissao_externa else None
+                    nfse_externa.row_hash if nfse_do_iss else None
+                ),
+                nfse_origem=origem_nfse,
+                chave_acesso_nfse=(
+                    getattr(nfse_externa, 'chave_acesso', None)
+                    if emissao_externa
+                    else None
                 ),
                 protocolo=(
                     emissao.protocolo if emissao is not None else None
@@ -953,7 +1053,7 @@ def acompanhar_atendimentos_particulares(  # noqa: PLR0912, PLR0915
                 ),
                 arquivo_disponivel=bool(
                     (
-                        emissao_externa
+                        nfse_do_iss
                         and nfse_externa.numero_nfse
                         and nfse_externa.codigo_verificacao_nfse
                         and len(

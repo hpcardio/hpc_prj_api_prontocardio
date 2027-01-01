@@ -372,6 +372,12 @@ class StatusAcompanhamentoParticular(str, Enum):
     ERRO_EMISSAO = 'ERRO_EMISSAO'
     INATIVA = 'INATIVA'
     AGUARDANDO_RECEBIMENTO = 'AGUARDANDO_RECEBIMENTO'
+    EMITIDA_AMBIENTE_NACIONAL = 'EMITIDA_AMBIENTE_NACIONAL'
+
+
+class OrigemNfseAcompanhamento(str, Enum):
+    AMBIENTE_NACIONAL = 'AMBIENTE_NACIONAL'
+    ISS_FORTALEZA = 'ISS_FORTALEZA'
 
 
 class OrigemRecebimentoMv(str, Enum):
@@ -437,6 +443,8 @@ class AcompanhamentoParticularItem(BaseModel):
     codigo_verificacao_nfse: str | None = None
     valor_nfse: Decimal | None = None
     nfse_externa_row_hash: str | None = None
+    nfse_origem: OrigemNfseAcompanhamento | None = None
+    chave_acesso_nfse: str | None = None
     protocolo: str | None = None
     erro_emissao: str | None = None
     emissao_atualizada_em: datetime | None = None
