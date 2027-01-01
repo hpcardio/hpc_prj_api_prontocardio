@@ -877,6 +877,10 @@ class NfseXml:
         String,
         init=False,
     )
+    prestador_inscricao_municipal: Mapped[str | None] = mapped_column(
+        String,
+        init=False,
+    )
     tomador_cnpj: Mapped[str | None] = mapped_column(String, init=False)
     tomador_cpf: Mapped[str | None] = mapped_column(String, init=False)
     tomador_razao_social: Mapped[str | None] = mapped_column(
