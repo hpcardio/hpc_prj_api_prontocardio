@@ -8,7 +8,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from sqlalchemy import func, or_, select
+from sqlalchemy import bindparam, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 
@@ -51,6 +51,7 @@ from app_prontocardio.schema import (
     EmpresaEmissoraUpdate,
     EmpresasEmissorasList,
     LoteEmissaoNfsePublic,
+    OrigemRecebimentoMv,
     ProcedimentoAtendimentoPublic,
     SolicitacaoAtendimentoHistoricoPublic,
     SolicitacaoNotaCreate,
@@ -97,6 +98,11 @@ CONVENIOS_ORACLE_ACOMPANHAMENTO_PARTICULAR = {
         'PRONTOCARDIO REDE',
         'PRONTOREDE',
     ),
+    ConvenioAcompanhamentoParticular.PRONTO_CHECKUP: (
+        'PRONTO CHECK UP',
+        'PRONTO CHECKUP',
+        'PRONTOCHECKUP',
+    ),
 }
 CONVENIOS_ACOMPANHAMENTO_PARTICULAR = tuple(
     nome_oracle
@@ -137,6 +143,7 @@ def _convenio_elegivel_nfse(value) -> bool:
     return _normalizar_convenio_procedimento(value) in {
         ConvenioAcompanhamentoParticular.PARTICULAR.value,
         ConvenioAcompanhamentoParticular.PRONTOREDE.value,
+        ConvenioAcompanhamentoParticular.PRONTO_CHECKUP.value,
     }
 
 
@@ -442,6 +449,89 @@ def _consultar_atendimentos_particulares(
     return atendimentos
 
 
+LOTE_RECEBIMENTOS_MV = 900
+# Recebimento do atendimento no MV: título do contas a receber do próprio
+# atendimento (recibo da tesouraria) com baixa não estornada, ou contrato de
+# adiantamento do atendimento recebido. Título da remessa inteira não conta:
+# não diz qual atendimento foi pago.
+SQL_RECEBIMENTOS_TESOURARIA_MV = text(
+    """
+    SELECT c.cd_atendimento AS codigo_atendimento,
+           MAX(r.dt_recebimento) AS recebido_em,
+           SUM(r.vl_recebido) AS valor_recebido
+      FROM dbamv.con_rec c
+      JOIN dbamv.itcon_rec i ON i.cd_con_rec = c.cd_con_rec
+      JOIN dbamv.reccon_rec r ON r.cd_itcon_rec = i.cd_itcon_rec
+     WHERE c.cd_atendimento IN :codigos
+       AND r.dt_estorno IS NULL
+       AND i.dt_cancelamento IS NULL
+     GROUP BY c.cd_atendimento
+    """
+).bindparams(bindparam('codigos', expanding=True))
+SQL_RECEBIMENTOS_ADIANTAMENTO_MV = text(
+    """
+    SELECT ca.cd_atendimento AS codigo_atendimento,
+           MAX(NVL(r.dt_recebimento, ca.dt_contrato_adiant)) AS recebido_em,
+           MAX(NVL(ca.vl_saldo_recebido, ca.vl_contrato_adiant))
+               AS valor_recebido
+      FROM dbamv.contrato_adiantamento ca
+      LEFT JOIN dbamv.reccon_rec r
+        ON r.cd_contrato_adiant = ca.cd_contrato_adiant
+       AND r.dt_estorno IS NULL
+     WHERE ca.cd_atendimento IN :codigos
+       AND ca.dt_cancelamento IS NULL
+       AND (ca.sn_recebido = 'S' OR r.cd_reccon_rec IS NOT NULL)
+     GROUP BY ca.cd_atendimento
+    """
+).bindparams(bindparam('codigos', expanding=True))
+
+
+def _consultar_recebimentos_mv(
+    session_oracle: Session,
+    codigos_atendimento: set[int],
+) -> dict[int, dict]:
+    """Recebimento de cada atendimento no MV (tesouraria tem prioridade)."""
+    codigos = sorted(codigos_atendimento)
+    recebimentos: dict[int, dict] = {}
+    consultas = (
+        (OrigemRecebimentoMv.ADIANTAMENTO, SQL_RECEBIMENTOS_ADIANTAMENTO_MV),
+        (OrigemRecebimentoMv.TESOURARIA, SQL_RECEBIMENTOS_TESOURARIA_MV),
+    )
+    for origem, consulta in consultas:
+        for inicio in range(0, len(codigos), LOTE_RECEBIMENTOS_MV):
+            lote = codigos[inicio : inicio + LOTE_RECEBIMENTOS_MV]
+            for linha in session_oracle.execute(
+                consulta,
+                {'codigos': lote},
+            ).mappings():
+                recebimentos[int(linha['codigo_atendimento'])] = {
+                    'origem': origem,
+                    'data': linha['recebido_em'],
+                    'valor': (
+                        _valor_monetario(linha['valor_recebido'])
+                        if linha['valor_recebido'] is not None
+                        else None
+                    ),
+                }
+    return recebimentos
+
+
+def _status_pendencia_emissao(
+    status_solicitacao: StatusAcompanhamentoParticular,
+    nfse_externa: NfseXml | None,
+    recebimento: dict | None,
+) -> StatusAcompanhamentoParticular:
+    """Sem o fluxo de solicitação: nota localizada, recebido sem nota ou
+    aguardando o recebimento no MV."""
+    if status_solicitacao == StatusAcompanhamentoParticular.EMITIDA:
+        return StatusAcompanhamentoParticular.EMITIDA
+    if nfse_externa is not None:
+        return StatusAcompanhamentoParticular.EMITIDA_DIRETAMENTE_ISS
+    if recebimento is not None:
+        return StatusAcompanhamentoParticular.PENDENTE_EMISSAO
+    return StatusAcompanhamentoParticular.AGUARDANDO_RECEBIMENTO
+
+
 def _solicitacoes_mais_recentes_por_atendimento(
     codigos_atendimento: set[int],
     session_postgres: Session,
@@ -542,11 +632,13 @@ def _numero_nfse_normalizado(value) -> str:
     return numero.lstrip('0') or ('0' if numero else '')
 
 
-def _consultar_nfses_externas_por_atendimento(  # noqa: PLR0912
+def _consultar_nfses_externas_por_atendimento(  # noqa: PLR0912, PLR0915
     atendimentos: list[dict],
     solicitacoes_por_atendimento: dict[int, tuple],
     session_postgres: Session,
+    recebimentos_por_atendimento: dict[int, dict] | None = None,
 ) -> dict[int, NfseXml]:
+    recebimentos_por_atendimento = recebimentos_por_atendimento or {}
     cpfs = set()
     for atendimento in atendimentos:
         dados_solicitacao = solicitacoes_por_atendimento.get(
@@ -637,6 +729,10 @@ def _consultar_nfses_externas_por_atendimento(  # noqa: PLR0912
         valor_conta = _valor_monetario(atendimento.get('valor_conta'))
         if valor_conta not in valores:
             valores.append(valor_conta)
+        recebimento = recebimentos_por_atendimento.get(codigo_atendimento)
+        valor_recebido = recebimento['valor'] if recebimento else None
+        if valor_recebido is not None and valor_recebido not in valores:
+            valores.append(valor_recebido)
 
         candidatos = []
         chave_escolhida = None
@@ -728,11 +824,19 @@ def acompanhar_atendimentos_particulares(  # noqa: PLR0912, PLR0915
                 session_postgres,
             )
         )
+        recebimentos_por_atendimento = _consultar_recebimentos_mv(
+            session_oracle,
+            {
+                atendimento['codigo_atendimento']
+                for atendimento in atendimentos_oracle
+            },
+        )
         nfses_externas_por_atendimento = (
             _consultar_nfses_externas_por_atendimento(
                 atendimentos_oracle,
                 solicitacoes_por_atendimento,
                 session_postgres,
+                recebimentos_por_atendimento,
             )
         )
     except SQLAlchemyError as exc:
@@ -740,7 +844,7 @@ def acompanhar_atendimentos_particulares(  # noqa: PLR0912, PLR0915
             status_code=HTTPStatus.SERVICE_UNAVAILABLE,
             detail=(
                 'Não foi possível carregar os atendimentos dos convênios '
-                'Particular e Prontorede no momento.'
+                'Particular, Prontorede e Pronto Check Up no momento.'
             ),
         ) from exc
 
@@ -757,18 +861,18 @@ def acompanhar_atendimentos_particulares(  # noqa: PLR0912, PLR0915
         nfse_externa = nfses_externas_por_atendimento.get(
             atendimento['codigo_atendimento']
         )
-        status = _status_acompanhamento_particular(
-            solicitacao,
-            workflow,
-            emissao,
+        recebimento = recebimentos_por_atendimento.get(
+            atendimento['codigo_atendimento']
         )
-        if (
-            nfse_externa is not None
-            and status != StatusAcompanhamentoParticular.EMITIDA
-        ):
-            status = (
-                StatusAcompanhamentoParticular.EMITIDA_DIRETAMENTE_ISS
-            )
+        status = _status_pendencia_emissao(
+            _status_acompanhamento_particular(
+                solicitacao,
+                workflow,
+                emissao,
+            ),
+            nfse_externa,
+            recebimento,
+        )
         emissao_externa = (
             status
             == StatusAcompanhamentoParticular.EMITIDA_DIRETAMENTE_ISS
@@ -868,6 +972,16 @@ def acompanhar_atendimentos_particulares(  # noqa: PLR0912, PLR0915
                     solicitacao.data_criacao
                     if solicitacao is not None
                     else None
+                ),
+                recebido_mv=recebimento is not None,
+                recebimento_origem=(
+                    recebimento['origem'] if recebimento else None
+                ),
+                recebimento_data=(
+                    recebimento['data'] if recebimento else None
+                ),
+                recebimento_valor=(
+                    recebimento['valor'] if recebimento else None
                 ),
                 atualizada_em=(
                     nfse_externa.data_hora
@@ -1058,7 +1172,9 @@ def acompanhar_atendimentos_particulares(  # noqa: PLR0912, PLR0915
                 data=data_resumo,
                 total=dados['total'],
                 emitidas=dados['emitidas'],
-                pendentes=dados['total'] - dados['emitidas'],
+                pendentes=dados['status'][
+                    StatusAcompanhamentoParticular.PENDENTE_EMISSAO
+                ]['quantidade'],
                 valor_total=dados['valor_total'],
                 resumo_status=[
                     AcompanhamentoParticularResumoStatus(

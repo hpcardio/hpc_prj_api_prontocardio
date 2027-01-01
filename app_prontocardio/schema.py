@@ -371,11 +371,18 @@ class StatusAcompanhamentoParticular(str, Enum):
     EMITIDA_DIRETAMENTE_ISS = 'EMITIDA_DIRETAMENTE_ISS'
     ERRO_EMISSAO = 'ERRO_EMISSAO'
     INATIVA = 'INATIVA'
+    AGUARDANDO_RECEBIMENTO = 'AGUARDANDO_RECEBIMENTO'
+
+
+class OrigemRecebimentoMv(str, Enum):
+    TESOURARIA = 'TESOURARIA'
+    ADIANTAMENTO = 'ADIANTAMENTO'
 
 
 class ConvenioAcompanhamentoParticular(str, Enum):
     PARTICULAR = 'PARTICULAR'
     PRONTOREDE = 'PRONTOREDE'
+    PRONTO_CHECKUP = 'PRONTO_CHECKUP'
 
 
 class AcompanhamentoParticularFilter(BaseModel):
@@ -436,6 +443,10 @@ class AcompanhamentoParticularItem(BaseModel):
     arquivo_disponivel: bool = False
     solicitada_em: datetime | None = None
     atualizada_em: datetime | None = None
+    recebido_mv: bool = False
+    recebimento_origem: OrigemRecebimentoMv | None = None
+    recebimento_data: datetime | None = None
+    recebimento_valor: Decimal | None = None
     solicitacao: SolicitacaoNotaWorkflowPublic | None = None
 
 
