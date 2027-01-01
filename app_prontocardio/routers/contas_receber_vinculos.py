@@ -45,6 +45,10 @@ from app_prontocardio.routers.contas_receber import (
     remessas_mv,
 )
 from app_prontocardio.services.contas_receber_fluxo import dinheiro
+from app_prontocardio.services.nfse_nacional_pdf import (
+    gerar_pdf_nfse_nacional,
+    nota_nacional_da_nfse_xml,
+)
 from app_prontocardio.services.nfse_pdf_fortaleza import (
     PdfIndisponivel,
     baixar_pdf_oficial,
@@ -407,7 +411,8 @@ def remover_nfse(cd_remessa: int, postgres: SessionPostgres, usuario: AcessoFlux
 # ------------------------------------------------------- PDF da NFS emitida
 
 SQL_NFSE_DANFSE = text("""
-SELECT numero_nfse, codigo_verificacao_nfse, prestador_inscricao_municipal
+SELECT numero_nfse, codigo_verificacao_nfse, prestador_inscricao_municipal,
+       arquivo_origem, xml_campos
   FROM api_prontocardio.nfse_xml
  WHERE prestador_cnpj = :cnpj AND numero_nfse = :numero
  ORDER BY data_hora DESC NULLS LAST
@@ -428,7 +433,9 @@ def ver_pdf_nfse(cnpj: str, numero: str, postgres: SessionPostgres, _usuario: Ac
     """PDF oficial (DANFSe) da NFS emitida pelo hospital/PA, baixado do ISS Fortaleza.
 
     Usa a mesma cópia guardada do Contas a Pagar (contas_pagar_nfse_pdf) quando o
-    portal do ISS não responde. Só NFS dos prestadores do hospital.
+    portal do ISS não responde. Só NFS dos prestadores do hospital. A nota lida
+    do Emissor Nacional (sem PDF sem captcha) tem o DANFSe montado com os dados
+    raspados da tela Visualizar.
     """
     cnpj = ''.join(ch for ch in cnpj if ch.isdigit())
     if cnpj not in PRESTADORES_HOSPITAL or not RE_NUMERO_NFSE.match(numero):
@@ -436,6 +443,9 @@ def ver_pdf_nfse(cnpj: str, numero: str, postgres: SessionPostgres, _usuario: Ac
     nota = postgres.execute(SQL_NFSE_DANFSE, {'cnpj': cnpj, 'numero': numero}).mappings().first()
     if nota is None:
         raise HTTPException(HTTPStatus.NOT_FOUND, 'NFS não encontrada.')
+    nacional = nota_nacional_da_nfse_xml(nota.get('arquivo_origem'), nota.get('xml_campos'), nota['numero_nfse'])
+    if nacional is not None:
+        return _pdf(gerar_pdf_nfse_nacional(nacional), cnpj, numero, 'nacional')
     chave = {'cnpj': cnpj, 'numero': numero}
     postgres.execute(text(DDL_NFSE_PDF))
     postgres.commit()

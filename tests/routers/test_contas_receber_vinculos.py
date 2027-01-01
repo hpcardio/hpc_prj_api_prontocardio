@@ -200,6 +200,26 @@ def test_pdf_da_nfs_emitida_vem_do_iss_e_fica_guardado(monkeypatch):
     assert any('INSERT INTO api_prontocardio.contas_pagar_nfse_pdf' in sql for sql, _ in sessao.executions)
 
 
+def test_pdf_da_nfs_do_emissor_nacional_e_montado_com_os_dados_raspados(monkeypatch):
+    geradas = []
+    monkeypatch.setattr(rota, 'gerar_pdf_nfse_nacional', lambda nota: geradas.append(nota) or b'%PDF-nacional')
+    monkeypatch.setattr(rota, 'baixar_pdf_oficial', lambda *_a: pytest.fail('não deve ir ao ISS'))
+    chave = '2304400' + '9' * 43
+    nacional = {
+        'numero_nfse': '42', 'codigo_verificacao_nfse': None, 'prestador_inscricao_municipal': None,
+        'arquivo_origem': f'emissor_nacional/{chave}',
+        'xml_campos': '{"origem": "emissor_nacional", "situacao_nfse": "gerada", "abas": {"nfse": {}}}',
+    }
+    sessao = FakeSession([[nacional]])
+
+    resposta = rota.ver_pdf_nfse('08711085000128', '42', sessao, USUARIO)
+
+    assert resposta.body == b'%PDF-nacional'
+    assert resposta.headers['x-nfse-origem'] == 'nacional'
+    assert geradas == [{'abas': {'nfse': {}}, 'chave_acesso': chave, 'numero_nfse': '42', 'situacao_nfse': 'gerada'}]
+    assert len(sessao.executions) == 1
+
+
 def test_pdf_usa_a_copia_guardada_quando_o_iss_falha(monkeypatch):
     def falha(*_a):
         raise rota.PdfIndisponivel('ISS fora')

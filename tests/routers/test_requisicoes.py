@@ -74,11 +74,6 @@ def _sem_recebimentos_mv(monkeypatch):
         '_consultar_recebimentos_mv',
         lambda _session, _codigos: {},
     )
-    monkeypatch.setattr(
-        requisicoes,
-        '_consultar_nfses_nacionais',
-        lambda _session, _cpfs: ([], None),
-    )
 
 
 def dados_atendimento():
